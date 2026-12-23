@@ -3,7 +3,7 @@
 | Phase | Acceptance | Status |
 | --- | --- | --- |
 | 0 | Reconcile the specification with the pinned Kiri client and define architecture | Complete |
-| 1 | Build Rust project and verify a configured TLS listener starts and shuts down | Pending |
+| 1 | Build Rust project and verify a configured TLS listener starts and shuts down | Complete |
 | 2 | Authenticate a stock CLI, verify status, and obtain a live URL over loopback | Pending |
 | 3 | Fetch a local service over HTTPS through a real CLI tunnel | Pending |
 | 4 | Route at least five concurrent shares and isolate cleanup | Pending |
