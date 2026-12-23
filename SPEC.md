@@ -4,7 +4,7 @@
 
 ## Outcome
 
-An operator can run three or more simultaneous shares with one Kumo token, receive a distinct public HTTPS URL for each, and stop one without interrupting the others. The local machine opens only outbound connections. Kumo operates independently of Kiri Cloud.
+An operator can run five or more simultaneous shares with one Kumo token, receive a distinct public HTTPS URL for each, and stop one without interrupting the others. The local machine opens only outbound connections. Kumo operates independently of Kiri Cloud.
 
 A **share** is a registered public hostname backed by one Kiri TLS session. A **stream** carries one visitor connection within that session. Many visitors can use a single share.
 
@@ -19,6 +19,7 @@ Deploy a single Rust process on a VPS. Provide a container image and a Compose e
 | `share_domain` | `share.example.net` | Dedicated parent for visitor hostnames |
 | `cert_file`, `key_file` | `/run/tls/fullchain.pem`, `/run/tls/key.pem` | PEM chain and private key |
 | `token_file` | `/run/secrets/kumo_token` | One operator-generated random token, at least 32 random bytes encoded as hex |
+| `public_port` | `443` | HTTPS port in visitor URLs and accepted Host values, independent of the bind port |
 | `max_sessions` | `128` | Process capacity, configurable |
 | `max_streams` | `1024` | Concurrent visitor streams across all sessions, configurable |
 
@@ -38,7 +39,7 @@ kiri share status
 kiri share 3000 --name demo --no-reserve --json
 ```
 
-Expect a live event with a URL such as `https://demo-g7k4p2fr6wm5.share.example.net`. A bare port or container name works without naming flags. Use `--no-reserve` with explicit names to skip Kiri's reservation API. Use `KIRI_SHARE_CA` for a private test CA. Visitor browsers must also trust the certificate.
+Expect a live event with a URL such as `https://demo-g7k4p2fr6wm5.share.example.net`. A bare port or container name works without naming flags. Use `--no-reserve` with explicit names to skip Kiri's reservation API. Use `KIRI_SHARE_CA` for a private test CA and `KIRI_SHARE_CONNECT` to override the TCP destination without changing SNI or the API Host. Visitor browsers must also trust the certificate.
 
 **Exposure:** Anyone with the URL can access a share by default. The Kumo token authorizes publishers. For visitor authentication use Kiri's local `--auth` option. Kumo terminates HTTPS and can see application data. Only use an edge you trust. Kiri's server override also redirects diagnostic submissions. Kumo rejects them without storing bodies.
 
@@ -59,7 +60,7 @@ Select by TLS SNI and ALPN before reading application data.
 | Single label under share domain | `http/1.1` or absent | Route to the live share |
 | Other combinations | Any | Reject |
 
-Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one HTTP Host matching SNI after removing an optional default port. Reject missing, duplicate or conflicting authorities before forwarding. Unknown shares return 404. A visitor request for `/v1/whoami` goes to the shared application only.
+Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one HTTP Host matching SNI after allowing a bare hostname or its configured public HTTPS port. Reject missing, duplicate or conflicting authorities before forwarding. Unknown shares return 404. A visitor request for `/v1/whoami` goes to the shared application only.
 
 ## Publisher protocol
 
@@ -68,9 +69,9 @@ Pin the upstream Rust `kiri-share-proto` crate at the revision below. Use its co
 1. Require `Hello` within 10 seconds of TLS establishment. Check protocol 1 and compare the supplied token in constant time. Treat device, machine, host, target and client as untrusted metadata. Never dial the target from Kumo.
 2. Return `Refused` and close for unsupported versions or invalid tokens. On temporary capacity exhaustion close before registration so the client can retry. Never allocate a route before authentication.
 3. Lowercase the requested name, replace runs outside ASCII letters and digits with a hyphen, truncate to 40 characters and trim edge hyphens. Fall back to `app`. Append a hyphen and 12 random lowercase base32 characters. Claim the hostname atomically and retry collisions. A name is a hint, never proof of ownership.
-4. Send `Welcome` with the public HTTPS URL and the fields below. Queue it before any `Open`. Undo registration on write failure. Skip optional build challenges and extra lanes even when offered.
+4. Send `Welcome` with the public HTTPS URL and the fields below. Write it before publishing the route. Release the hostname on write failure. Skip optional build challenges and extra lanes even when offered.
 5. Send `Ping` every 30 seconds and echo peer pings with matching `Pong`. Close a session after 90 seconds without a valid reply. On shutdown stop admissions, send `Goodbye` with reconnect enabled and close sessions.
-6. On every exit remove only the departing session's own route, cancel its streams and release capacity. Reconnection creates a fresh URL. No hostname survives a restart.
+6. On every exit remove only the departing session's own route, cancel its streams and release capacity. Reconnection creates a fresh URL. Kiri requests the last issued first label as its next naming hint. No hostname survives a restart.
 
 | Welcome field | Value |
 | --- | --- |
@@ -117,7 +118,7 @@ Run integration tests against the pinned CLI with a local test CA and local DNS.
 | --- | --- |
 | 1. Handshake | Stock CLI reports signed in and no share quota. Wrong token, unsupported version and timeout leave zero routes. |
 | 2. First share | A visitor receives the exact response from a local HTTP service via the URL in the live event. Unknown names and Host mismatches never reach it. |
-| 3. Concurrency | Start three shares with the same token and preferred name against distinct services. All URLs differ. Concurrent requests return the correct marker. Stop one and verify 404 there and continued service on both others. |
+| 3. Concurrency | Start five shares with the same token and preferred name against distinct services. All URLs differ. Concurrent requests return the correct marker. Stop one and verify 404 there and continued service on the other four. |
 | 4. Streaming | Upload and download 10 MiB byte-for-byte. Stall one visitor and confirm another completes. Exercise WebSocket echo, half-close, reset and malformed frames. |
 | 5. Authentication | With Kiri `--auth`, missing or wrong credentials never reach the app. Correct credentials work and Kiri strips the password before forwarding. |
 | 6. Recovery | Drop the tunnel, restart Kumo, rotate secrets and exhaust configured capacity. Check route cleanup, reconnect behavior, bounded memory and secret-free logs. |

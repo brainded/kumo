@@ -1,0 +1,17 @@
+# Kiri compatibility
+
+The source baseline is [Kiri 5a82d85](https://github.com/libracoder/kiri/tree/5a82d857bfa58e1fe6ce03f87342c3c5a1ceb9f6). The protocol crate has an Apache-2.0 workspace licence, uses Rust edition 2024, and brings in RustCrypto HMAC and SHA-2 for optional attestation. Cargo can resolve the package from a pinned Git revision without building the client or needing a sibling checkout. Kumo reuses the frame codec and leaves attestation and extra lanes disabled through the documented negotiation.
+
+| Client behavior | Kumo behavior |
+| --- | --- |
+| Kiri dials `KIRI_SHARE_SERVER` and verifies its DNS name. `KIRI_SHARE_CONNECT` can override the socket address. | Loopback tests use the connect override while preserving the certificate name, SNI and HTTP Host. Visitor tests can use a client-side DNS override. |
+| Kiri merges `KIRI_SHARE_CA` with its usual trust roots. | Tests generate an isolated CA and an edge certificate with edge and wildcard SANs. |
+| The account API sends a bare Host even on a custom port, reads to EOF, and uses a separate TLS connection. | The edge accepts the bare hostname and closes the HTTP connection after the response. |
+| A refusal is terminal. An EOF or reconnect-enabled Goodbye is retried. The issued first label becomes the next requested name. | Capacity closes without a refusal. A reconnect claims a fresh hostname. Kumo treats the reused label as a hint. |
+| `--name` may trigger the cloud-style reservation request. | Use `--name demo --no-reserve`. Bare targets work with no naming flags. |
+| A zero Welcome window becomes 256 KiB. Kiri can return credit in batches and stop granting it after EOF. | Each direction carries independent credit. Residual unacknowledged bytes at teardown are expected. |
+| Kiri dials the local service after Open. It can Reset when the target is unreachable. | The gateway returns 502 if the stream fails before response headers. |
+| Kiri's `--auth` parses the request locally and consumes Basic credentials. The FakeEdge tests exercise headers, rejected upgrades, chunk boundaries and half-close behavior. | Kumo preserves Authorization on visitor requests and delegates credential checks to Kiri. |
+| Kiri treats a nonnumeric tunnel quota as unlimited. | The edge sends `null` for `limits.tunnels` and enforces configurable infrastructure limits independently. |
+
+Source review covers configuration, API requests and response rendering, reconnect handling, feature negotiation, the stream paths with and without local authentication, protocol framing, optional attestation, and FakeEdge. FakeEdge drives Kiri's internal session loop and cannot establish CLI compatibility by itself. The release test runs the installed, unmodified CLI and records its version separately from the source baseline.
