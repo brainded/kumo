@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import signal
 import socket
 import ssl
 import struct
@@ -144,9 +145,9 @@ def wire_string(value):
     return struct.pack("<I", len(raw)) + raw
 
 
-def hello(token, version=1):
+def hello(token, version=1, name="demo"):
     return frame(1, struct.pack("<H", version) + b"".join(
-        wire_string(field) for field in (token, "test", "demo", "local", "loopback")
+        wire_string(field) for field in (token, "test", name, "local", "loopback")
     ))
 
 
@@ -657,6 +658,172 @@ def security(fixture):
     print("Defensive loopback checks: Host, framing, ALPN, usage, Reset, invalid credit, and route cleanup passed")
 
 
+@contextmanager
+def publish(fixture, name="demo"):
+    with dial(fixture) as publisher:
+        publisher.settimeout(15)
+        publisher.sendall(hello(fixture.token, name=name))
+        kind, welcome = receive(publisher)
+        assert kind == 2, kind
+        size = struct.unpack_from("<I", welcome)[0]
+        yield publisher, urlsplit(welcome[4:4 + size].decode()).hostname
+
+
+def request_stream(fixture, publisher, host):
+    """Send one visitor request and return its socket and stream ID."""
+    visitor = dial(fixture, host, "http/1.1")
+    visitor.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    while (message := receive(publisher))[0] != 4:
+        pass
+    assert receive(publisher)[0] == 5
+    return visitor, message[1][:4]
+
+
+def active_streams(fixture):
+    auth = [("Authorization", f"Bearer {fixture.token}")]
+    metrics = https(fixture, EDGE, "/metrics", headers=auth)[2].decode()
+    return int(metrics.split("\nkumo_active_streams ")[1].split()[0])
+
+
+def reclaim(fixture):
+    with fixture.server():
+        with publish(fixture) as (_, host):
+            label = host.split(".")[0]
+        eventually(lambda: https(fixture, host)[0] == 404)
+        with publish(fixture, label) as (holder, again):
+            assert again == host
+            # A holder that answers the probe keeps its name.
+            with dial(fixture) as rival:
+                rival.settimeout(15)
+                rival.sendall(hello(fixture.token, name=label))
+                kind, nonce = receive(holder)
+                assert kind == 9
+                holder.sendall(frame(10, nonce))
+                kind, welcome = receive(rival)
+                assert kind == 2 and host.encode() not in welcome and b"https://demo-" in welcome
+            # A holder that stays silent loses it, and its exit leaves the new route alone.
+            with publish(fixture, label) as (successor, taken):
+                assert taken == host
+                try:
+                    while True:
+                        receive(holder)
+                except (EOFError, OSError):
+                    pass
+                time.sleep(0.2)
+                with ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(https, fixture, host)
+                    assert receive(successor)[0] == 4
+                    stream = receive(successor)[1][:4]
+                    successor.sendall(frame(5, stream + b"HTTP/1.1 204 No Content\r\n\r\n") + frame(7, stream))
+                    assert pending.result(timeout=5)[0] == 204
+        with publish(fixture, "demo-abcdefghijkl") as (_, forged):
+            assert not forged.startswith("demo-abcdefghijkl."), "label was not issued by Kumo"
+    print("Simulated publisher: issued names reclaimed, live names protected, stale sessions replaced")
+
+
+def departures(fixture):
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\n"
+    with fixture.server(KUMO_MAX_STREAMS="1"), publish(fixture) as (publisher, host):
+        for response in (b"", head):
+            visitor, stream = request_stream(fixture, publisher, host)
+            if response:
+                publisher.sendall(frame(5, stream + response))
+                assert visitor.recv(4096)
+            visitor.close()
+            eventually(lambda: active_streams(fixture) == 0, seconds=3)
+    print("Simulated publisher: silent requests and event streams release their slot when the visitor leaves")
+
+
+def truncation(fixture):
+    head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial"
+    with fixture.server():
+        for ending in ("reset", "disconnect"):
+            with publish(fixture) as (publisher, host):
+                visitor, stream = request_stream(fixture, publisher, host)
+                with visitor:
+                    publisher.sendall(frame(5, stream + head))
+                    response = http.client.HTTPResponse(visitor)
+                    response.begin()
+                    assert response.read(7) == b"partial"
+                    if ending == "reset":
+                        publisher.sendall(frame(8, stream))
+                    else:
+                        publisher.close()
+                    try:
+                        response.read()
+                    except (http.client.IncompleteRead, OSError):
+                        continue
+                    raise AssertionError(f"{ending} looked like a complete response")
+    print("Simulated publisher: interrupted responses without a length fail instead of ending cleanly")
+
+
+def fairness(fixture):
+    with fixture.server(KUMO_MAX_STREAMS="4", KUMO_MAX_STREAMS_PER_SHARE="2"), ExitStack() as cleanup:
+        busy, busy_host = cleanup.enter_context(publish(fixture))
+        quiet, quiet_host = cleanup.enter_context(publish(fixture))
+        for _ in range(2):
+            cleanup.push(request_stream(fixture, busy, busy_host)[0])
+        assert https(fixture, busy_host)[0] == 503
+        cleanup.push(request_stream(fixture, quiet, quiet_host)[0])
+        assert active_streams(fixture) == 3
+
+    def refused(connect):
+        try:
+            connect().close()
+        except OSError:
+            return True
+        return False
+
+    # Four connections per address. Authenticated publishers give theirs back.
+    with fixture.server(KUMO_MAX_CONNECTIONS="32"), ExitStack() as cleanup:
+        for _ in range(6):
+            cleanup.enter_context(publish(fixture))
+        idle = [cleanup.enter_context(socket.create_connection(("127.0.0.1", fixture.port), timeout=5))
+                for _ in range(4)]
+        eventually(lambda: refused(lambda: dial(fixture)))
+        idle[0].close()
+        eventually(lambda: not refused(lambda: dial(fixture)))
+
+    # Visitors may hold six of eight connections, leaving two for publishers.
+    with fixture.server(KUMO_MAX_CONNECTIONS="8", KUMO_MAX_CONNECTIONS_PER_IP="8"), ExitStack() as cleanup:
+        for _ in range(6):
+            visitor = cleanup.enter_context(dial(fixture, EDGE, "http/1.1"))
+            visitor.sendall(b"GET /")
+        time.sleep(0.2)
+        with dial(fixture, EDGE, "http/1.1") as extra:
+            try:
+                assert not extra.recv(1), "HTTP connection used the publisher reserve"
+            except ConnectionResetError:
+                pass
+        cleanup.enter_context(publish(fixture))
+    print("Loopback fairness: per-share streams, per-address connections, and the publisher reserve passed")
+
+
+def certificate_reload(fixture):
+    def served():
+        with dial(fixture, EDGE, "http/1.1") as tls:
+            return tls.getpeercert(binary_form=True)
+
+    chain = fixture.root / "server.pem"
+    original = chain.read_bytes()
+    with fixture.server() as server, publish(fixture) as (publisher, host):
+        before = served()
+        chain.write_text("invalid")
+        server.send_signal(signal.SIGHUP)
+        time.sleep(0.3)
+        assert served() == before, "unusable certificate replaced a working one"
+        chain.write_bytes(original)
+        openssl(
+            "x509", "-req", "-days", "1", "-in", fixture.root / "server.csr",
+            "-CA", fixture.root / "ca.pem", "-CAkey", fixture.root / "ca.key", "-CAcreateserial",
+            "-extfile", fixture.root / "san.ext", "-out", chain,
+        )
+        server.send_signal(signal.SIGHUP)
+        eventually(lambda: served() != before)
+        request_stream(fixture, publisher, host)[0].close()
+    print("Loopback certificate reload: SIGHUP served the new certificate and kept shares online")
+
+
 def deadlines(fixture):
     with fixture.server(), dial(fixture) as publisher, dial(fixture, EDGE, "http/1.1") as partial:
         with socket.create_connection(("127.0.0.1", fixture.port), timeout=5) as raw:
@@ -706,10 +873,9 @@ def stock_reconnect(fixture, kiri):
             assert first.wait(timeout=8) == 0
             with fixture.server(KUMO_LISTEN=listen):
                 current = urlsplit(next_url(publisher)).hostname
-                assert current != previous
+                assert current == previous
                 assert https(fixture, current)[0] == 200
-                assert https(fixture, previous)[0] == 404
-    print("Stock Kiri recovery: publisher reconnected with a new routable URL after Kumo restarted")
+    print("Stock Kiri recovery: publisher kept its URL after Kumo restarted")
 
 
 
@@ -724,6 +890,11 @@ def main():
         protocol(fixture)
         half_close(fixture)
         security(fixture)
+        reclaim(fixture)
+        departures(fixture)
+        truncation(fixture)
+        fairness(fixture)
+        certificate_reload(fixture)
         deadlines(fixture)
         rotation(fixture)
         if args.kiri:

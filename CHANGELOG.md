@@ -6,4 +6,8 @@
 - Issue ephemeral wildcard HTTPS URLs with five independent shares verified using the same token.
 - Stream HTTP/1.1 requests and responses with bounded flow control. Support SSE, WebSocket upgrades, and Kiri's local `--auth`.
 - Enforce per-process infrastructure limits and expose health, readiness, and authenticated metrics.
+- Return an issued URL to its publisher on reconnect and replace stale sessions that no longer answer.
+- Reload the TLS certificate on SIGHUP without interrupting shares.
+- Release a visitor's stream when it disconnects, and fail interrupted responses instead of ending them cleanly.
+- Limit streams per share and connections per address, and reserve connections for publishers.
 - Provide a non-root Docker image, Compose configuration, generated-CA test suites, and deployment and operations guides.

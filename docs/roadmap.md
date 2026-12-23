@@ -4,8 +4,8 @@
 
 - Add a compatibility matrix for additional stock Kiri releases and container target resolution on each supported client platform.
 - Measure memory and throughput at larger connection counts and tune the provided limits from that evidence.
-- Reload certificates and rotate secrets without interrupting unrelated work.
-- Evaluate persistent names and per-publisher credentials for small teams.
+- Rotate secrets without interrupting unrelated work.
+- Evaluate exact names and per-publisher credentials for small teams.
 
 ## Later candidates
 

@@ -60,7 +60,9 @@ pub async fn serve(tls: TlsStream<TcpStream>, context: RequestContext<'_>) -> an
     });
     let connection = http1::Builder::new()
         .keep_alive(false)
-        .half_close(true)
+        // Reading EOF cancels the exchange, so a departed visitor frees its stream
+        // even while the application is silent.
+        .half_close(false)
         .max_buf_size(MAX_HEAD)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))

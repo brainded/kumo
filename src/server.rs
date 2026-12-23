@@ -1,4 +1,9 @@
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use rustls::{
@@ -23,6 +28,67 @@ use crate::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TlsConfigs {
+    http: Arc<ServerConfig>,
+    publisher: Arc<ServerConfig>,
+}
+
+impl TlsConfigs {
+    fn load(config: &Config) -> Result<Self> {
+        let mut http = tls_config(config)?;
+        let mut publisher = http.clone();
+        http.alpn_protocols = vec![b"http/1.1".to_vec()];
+        publisher.alpn_protocols = vec![kiri_share_proto::ALPN.to_vec()];
+        Ok(Self {
+            http: Arc::new(http),
+            publisher: Arc::new(publisher),
+        })
+    }
+}
+
+/// Connections held by each remote address, excluding authenticated publishers.
+struct IpLimits {
+    active: Mutex<HashMap<IpAddr, usize>>,
+    limit: usize,
+}
+
+pub struct IpSlot {
+    limits: Arc<IpLimits>,
+    address: IpAddr,
+}
+
+impl IpLimits {
+    fn acquire(self: &Arc<Self>, remote: IpAddr) -> Option<IpSlot> {
+        // One IPv6 host usually controls a whole /64.
+        let address = match remote {
+            IpAddr::V4(_) => remote,
+            IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64)).into(),
+        };
+        let mut active = self.active.lock().unwrap();
+        let count = active.entry(address).or_default();
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(IpSlot {
+            limits: self.clone(),
+            address,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut active = self.limits.active.lock().unwrap();
+        if let Some(count) = active.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.address);
+            }
+        }
+    }
+}
 
 fn tls_config(config: &Config) -> Result<ServerConfig> {
     let cert_pem = read_file(&config.cert_file, 2 * 1024 * 1024).context("read TLS chain")?;
@@ -69,10 +135,12 @@ fn tls_config(config: &Config) -> Result<ServerConfig> {
 struct State {
     config: Config,
     token: Token,
-    http_tls: Arc<ServerConfig>,
-    publisher_tls: Arc<ServerConfig>,
+    tls: RwLock<TlsConfigs>,
     publishers: Publishers,
     connections: Arc<Semaphore>,
+    /// Smaller than `connections`, so visitors leave room for publishers.
+    http_connections: Semaphore,
+    addresses: Arc<IpLimits>,
     stop: CancellationToken,
 }
 
@@ -96,19 +164,33 @@ impl State {
                 .is_some_and(|mut ids| ids.any(|id| id == protocol))
         };
         let (tls, route) = if edge && offered(kiri_share_proto::ALPN) {
-            (self.publisher_tls.clone(), Route::Publisher)
+            (self.tls.read().unwrap().publisher.clone(), Route::Publisher)
         } else if edge && offered(b"http/1.1")
             || under_domain(&hostname, &self.config.share_domain)
                 && (offered(b"http/1.1") || client.alpn().is_none())
         {
-            (self.http_tls.clone(), Route::Http { hostname, edge })
+            (
+                self.tls.read().unwrap().http.clone(),
+                Route::Http { hostname, edge },
+            )
         } else {
             anyhow::bail!("unsupported TLS route");
         };
         Ok((hello.into_stream(tls).await?, route))
     }
 
-    async fn handle(&self, socket: TcpStream, remote: IpAddr) {
+    /// Keep the current certificate if its replacement is unusable.
+    fn reload_tls(&self) {
+        match TlsConfigs::load(&self.config) {
+            Ok(tls) => {
+                *self.tls.write().unwrap() = tls;
+                tracing::info!("TLS certificate reloaded");
+            }
+            Err(err) => tracing::error!(error = %format!("{err:#}"), "TLS reload failed"),
+        }
+    }
+
+    async fn handle(&self, socket: TcpStream, remote: IpAddr, ip_slot: IpSlot) {
         let _ = socket.set_nodelay(true);
         let accepted = tokio::select! {
             _ = self.stop.cancelled() => return,
@@ -120,14 +202,24 @@ impl State {
         };
         match route {
             Route::Publisher => {
-                if session::accept(tls, &self.config, &self.token, &self.publishers, &self.stop)
-                    .await
-                    .is_err()
-                {
+                let session = session::accept(
+                    tls,
+                    &self.config,
+                    &self.token,
+                    &self.publishers,
+                    ip_slot,
+                    &self.stop,
+                );
+                if session.await.is_err() {
                     tracing::debug!("publisher connection failed");
                 }
             }
             Route::Http { hostname, edge } => {
+                let _ip_slot = ip_slot;
+                let Ok(_permit) = self.http_connections.try_acquire() else {
+                    tracing::debug!("HTTP connection capacity exhausted");
+                    return;
+                };
                 let context = http::RequestContext {
                     hostname: &hostname,
                     edge,
@@ -154,19 +246,26 @@ impl State {
 
 pub async fn serve(config: Config) -> Result<()> {
     let token = Token::load(&config.token_file)?;
-    let mut http_tls = tls_config(&config)?;
-    let mut publisher_tls = http_tls.clone();
-    http_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    publisher_tls.alpn_protocols = vec![kiri_share_proto::ALPN.to_vec()];
+    let tls = TlsConfigs::load(&config)?;
+    let mut reload = crate::ReloadSignal::new().context("install reload signal")?;
+    let publisher_reserve = config.max_sessions.min(config.max_connections / 4);
     let listener = TcpListener::bind(config.listen)
         .await
         .context("bind TLS listener")?;
     let state = Arc::new(State {
         token,
-        http_tls: Arc::new(http_tls),
-        publisher_tls: Arc::new(publisher_tls),
-        publishers: Publishers::new(config.max_sessions, config.max_streams),
+        tls: RwLock::new(tls),
+        publishers: Publishers::new(
+            config.max_sessions,
+            config.max_streams,
+            config.max_streams_per_share,
+        ),
         connections: Arc::new(Semaphore::new(config.max_connections)),
+        http_connections: Semaphore::new(config.max_connections - publisher_reserve),
+        addresses: Arc::new(IpLimits {
+            active: Mutex::default(),
+            limit: config.max_connections_per_ip,
+        }),
         stop: CancellationToken::new(),
         config,
     });
@@ -178,6 +277,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let result = loop {
         tokio::select! {
             result = &mut shutdown => break result,
+            _ = reload.recv() => state.reload_tls(),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if result.is_err() {
                     tracing::warn!("connection task failed");
@@ -195,13 +295,18 @@ pub async fn serve(config: Config) -> Result<()> {
                         continue;
                     }
                 };
+                let remote = remote.ip().to_canonical();
+                let Some(ip_slot) = state.addresses.acquire(remote) else {
+                    tracing::debug!("address connection limit reached");
+                    continue;
+                };
                 let Ok(permit) = state.connections.clone().try_acquire_owned() else {
                     continue;
                 };
                 let state = state.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    state.handle(socket, remote.ip()).await;
+                    state.handle(socket, remote, ip_slot).await;
                 });
             }
         }
@@ -219,4 +324,26 @@ pub async fn serve(config: Config) -> Result<()> {
     }
     tracing::info!("shutdown complete");
     result.context("wait for shutdown signal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_limit_groups_ipv6_networks_and_releases_slots() {
+        let limits = Arc::new(IpLimits {
+            active: Mutex::default(),
+            limit: 1,
+        });
+        let acquire = |ip: &str| limits.acquire(ip.parse().unwrap());
+        let held = acquire("2001:db8::1");
+        assert!(held.is_some());
+        assert!(acquire("2001:db8::2").is_none());
+        assert!(acquire("2001:db8:0:1::1").is_some());
+        assert!(acquire("192.0.2.1").is_some());
+        drop(held);
+        assert!(acquire("2001:db8::2").is_some());
+        assert!(limits.active.lock().unwrap().is_empty());
+    }
 }

@@ -36,6 +36,6 @@ Open the HTTPS URL that Kiri prints. Run more `kiri share` processes against oth
 
 Kumo supports HTTP/1.1, streaming uploads and downloads, chunked bodies, SSE, and WebSocket upgrades. The local release matrix used unmodified Kiri 0.3.4, including five simultaneous shares and a Docker Compose tunnel for a container shared by name. The [compatibility notes](docs/compatibility.md) describe the pinned protocol revision and test evidence.
 
-URLs belong to individual publisher sessions and change on reconnect. Kumo v0.1 targets one operator and one server. Persistent names, custom visitor domains, multi-user accounts, HTTP/2, certificate automation, and distribution across multiple servers are outside this release.
+A running `kiri share` keeps its URL when it reconnects, including after a Kumo restart with the same token. Starting a new share allocates a new URL. Kumo v0.1 targets one operator and one server. Exact or reserved names, custom visitor domains, multi-user accounts, HTTP/2, certificate automation, and distribution across multiple servers are outside this release.
 
 [VPS deployment](docs/deployment.md) · [Local development](docs/development.md) · [Security and operations](docs/security.md) · [Specification](SPEC.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)

@@ -1,12 +1,16 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Result, ensure};
 use kiri_share_proto::{self as proto, Msg, Welcome};
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, split},
     net::TcpStream,
@@ -20,36 +24,52 @@ use crate::{
     config::{Config, Token},
     metrics::Usage,
     protocol::{FrameReader, invalid_frame, send, send_encoded},
+    server::IpSlot,
     tunnel::{Outbound, Tunnel, WireStream},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// An evicted or departing session may still be returning its permit.
+const CAPACITY_WAIT: Duration = Duration::from_secs(1);
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 
+const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const NONCE_CHARS: usize = 6;
+const SUFFIX_CHARS: usize = 2 * NONCE_CHARS;
+
+struct Route {
+    owner: u64,
+    tunnel: Option<Arc<Tunnel>>,
+}
+
 pub struct Publishers {
-    names: Mutex<HashMap<String, Option<Arc<Tunnel>>>>,
+    names: Mutex<HashMap<String, Route>>,
+    next_owner: AtomicU64,
     limit: Semaphore,
     streams: Arc<Semaphore>,
     pub usage: Arc<Usage>,
     max_sessions: usize,
     max_streams: usize,
+    share_streams: usize,
 }
 
 impl Publishers {
-    pub fn new(limit: usize, streams: usize) -> Self {
+    pub fn new(limit: usize, streams: usize, share_streams: usize) -> Self {
         Self {
             names: Mutex::new(HashMap::new()),
+            next_owner: AtomicU64::new(0),
             limit: Semaphore::new(limit),
             streams: Arc::new(Semaphore::new(streams)),
             usage: Arc::new(Usage::default()),
             max_sessions: limit,
             max_streams: streams,
+            share_streams,
         }
     }
 
     pub fn route(&self, hostname: &str) -> Option<Arc<Tunnel>> {
-        self.names.lock().unwrap().get(hostname).cloned().flatten()
+        self.names.lock().unwrap().get(hostname)?.tunnel.clone()
     }
 
     pub fn active_sessions(&self) -> usize {
@@ -60,47 +80,110 @@ impl Publishers {
         self.max_streams - self.streams.available_permits()
     }
 
-    fn register(&self, name: &str, domain: &str) -> Result<Registration<'_>> {
-        let prefix = name_prefix(name);
-        for _ in 0..16 {
-            let mut random = [0; 8];
-            getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("random source failed"))?;
-            let value = u64::from_le_bytes(random);
-            let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
-            let suffix: String = (0..12)
-                .map(|i| alphabet[((value >> (5 * i)) & 31) as usize] as char)
-                .collect();
-            let hostname = format!("{prefix}-{suffix}.{domain}");
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.names.lock().unwrap().entry(hostname.clone())
+    /// Reserve a hostname. A label Kumo issued earlier is returned to its
+    /// publisher unless another live session holds it.
+    async fn register(&self, name: &str, domain: &str, token: &Token) -> Result<Registration<'_>> {
+        let issued = issued_prefix(name, token);
+        if issued.is_some() {
+            let hostname = format!("{name}.{domain}");
+            if let Some(registration) = self.claim(&hostname, None) {
+                return Ok(registration);
+            }
+            if let Some(holder) = self.route(&hostname)
+                && !holder.responds().await
             {
-                entry.insert(None);
-                return Ok(Registration {
-                    publishers: self,
-                    hostname,
-                });
+                holder.stop.cancel();
+                if let Some(registration) = self.claim(&hostname, Some(&holder)) {
+                    return Ok(registration);
+                }
+            }
+        }
+        let prefix = issued.map_or_else(|| name_prefix(name), str::to_owned);
+        for _ in 0..16 {
+            let mut random = [0; 4];
+            getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("random source failed"))?;
+            let suffix = label_suffix(token, &prefix, &encode(random));
+            if let Some(registration) = self.claim(&format!("{prefix}-{suffix}.{domain}"), None) {
+                return Ok(registration);
             }
         }
         anyhow::bail!("visitor hostname allocation failed")
+    }
+
+    /// Take a vacant hostname, or one still held by the `stale` tunnel.
+    fn claim(&self, hostname: &str, stale: Option<&Arc<Tunnel>>) -> Option<Registration<'_>> {
+        let mut names = self.names.lock().unwrap();
+        if let Some(route) = names.get(hostname) {
+            let holder = route.tunnel.as_ref()?;
+            if !stale.is_some_and(|stale| Arc::ptr_eq(stale, holder)) {
+                return None;
+            }
+        }
+        let owner = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        let route = Route {
+            owner,
+            tunnel: None,
+        };
+        names.insert(hostname.to_owned(), route);
+        Some(Registration {
+            publishers: self,
+            hostname: hostname.to_owned(),
+            owner,
+        })
     }
 }
 
 struct Registration<'a> {
     publishers: &'a Publishers,
     hostname: String,
+    owner: u64,
 }
 
 impl Registration<'_> {
     fn publish(&self, tunnel: Arc<Tunnel>) {
         let mut names = self.publishers.names.lock().unwrap();
-        *names.get_mut(&self.hostname).unwrap() = Some(tunnel);
+        // Unpublished routes are never taken over.
+        names.get_mut(&self.hostname).unwrap().tunnel = Some(tunnel);
     }
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.publishers.names.lock().unwrap().remove(&self.hostname);
+        let mut names = self.publishers.names.lock().unwrap();
+        if names
+            .get(&self.hostname)
+            .is_some_and(|route| route.owner == self.owner)
+        {
+            names.remove(&self.hostname);
+        }
     }
+}
+
+/// Encode the low 30 bits as six base32 characters.
+fn encode(bytes: [u8; 4]) -> String {
+    let value = u32::from_le_bytes(bytes);
+    (0..NONCE_CHARS)
+        .map(|i| ALPHABET[((value >> (5 * i)) & 31) as usize] as char)
+        .collect()
+}
+
+/// A random nonce and its keyed tag. Both are unpredictable without the token,
+/// and the tag identifies issued labels without stored state.
+fn label_suffix(token: &Token, prefix: &str, nonce: &str) -> String {
+    let tag = token.sign_label(prefix, nonce);
+    format!("{nonce}{}", encode([tag[0], tag[1], tag[2], tag[3]]))
+}
+
+fn issued_prefix<'a>(name: &'a str, token: &Token) -> Option<&'a str> {
+    let (prefix, suffix) = name.rsplit_once('-')?;
+    if suffix.len() != SUFFIX_CHARS
+        || !suffix.bytes().all(|byte| ALPHABET.contains(&byte))
+        || prefix != name_prefix(prefix)
+    {
+        return None;
+    }
+    let expected = label_suffix(token, prefix, &suffix[..NONCE_CHARS]);
+    bool::from(expected.as_bytes().ct_eq(suffix.as_bytes())).then_some(prefix)
 }
 
 fn name_prefix(name: &str) -> String {
@@ -133,6 +216,7 @@ pub async fn accept(
     config: &Config,
     token: &Token,
     publishers: &Publishers,
+    ip_slot: IpSlot,
     stop: &CancellationToken,
 ) -> Result<()> {
     let mut frames = FrameReader::default();
@@ -156,11 +240,17 @@ pub async fn accept(
         tracing::debug!("publisher refused");
         return Ok(());
     }
-    let Ok(_permit) = publishers.limit.try_acquire() else {
+    // Publishers count against max_sessions from here on. Many can share an address.
+    drop(ip_slot);
+    // Reclaim a hostname first, since evicting its stale session frees a permit.
+    let registration = tokio::select! {
+        _ = stop.cancelled() => return Ok(()),
+        result = publishers.register(hello.name, &config.share_domain, token) => result?,
+    };
+    let Ok(Ok(_permit)) = timeout(CAPACITY_WAIT, publishers.limit.acquire()).await else {
         return Ok(());
     };
 
-    let registration = publishers.register(hello.name, &config.share_domain)?;
     let mut url = format!("https://{}", registration.hostname);
     if config.public_port != 443 {
         url.push_str(&format!(":{}", config.public_port));
@@ -181,6 +271,7 @@ pub async fn accept(
     .await?;
     let (tunnel, outgoing) = Tunnel::new(
         publishers.streams.clone(),
+        publishers.share_streams,
         Duration::from_secs(config.stream_idle_secs),
         publishers.usage.clone(),
     );
@@ -205,6 +296,8 @@ async fn run(
         result = write_frames(writer, outgoing, tunnel, stop) => result,
         result = read_frames(reader, frames, tunnel, &heartbeat) => result,
         result = ping(tunnel, &heartbeat) => result,
+        // A reconnecting publisher took over this session's hostname.
+        _ = tunnel.stop.cancelled() => Ok(()),
     }
 }
 
@@ -242,7 +335,10 @@ async fn read_frames(
     loop {
         match frames.read(&mut reader).await {
             Ok(Msg::Ping(nonce)) => tunnel.send(Msg::Pong(nonce)).await?,
-            Ok(Msg::Pong(nonce)) => heartbeat.lock().unwrap().accept(nonce),
+            Ok(Msg::Pong(nonce)) => {
+                heartbeat.lock().unwrap().accept(nonce);
+                tunnel.pong_received();
+            }
             Ok(Msg::Data { stream, data }) => tunnel.receive(WireStream::Data(stream, data))?,
             Ok(Msg::Window { stream, credit }) => {
                 tunnel.receive(WireStream::Window(stream, credit))?
@@ -311,5 +407,30 @@ mod tests {
             name_prefix(&format!("{}--x", "a".repeat(39))),
             "a".repeat(39)
         );
+    }
+
+    #[tokio::test]
+    async fn issued_labels_are_reclaimed_only_with_a_valid_tag() {
+        let token = Token([b'a'; 64]);
+        let publishers = Publishers::new(4, 4, 4);
+        let register = |name: String| {
+            let (publishers, token) = (&publishers, &token);
+            async move { publishers.register(&name, "s.test", token).await.unwrap() }
+        };
+        let first = register("a-b".into()).await;
+        let hostname = first.hostname.clone();
+        let label = hostname.strip_suffix(".s.test").unwrap().to_owned();
+        assert_eq!(issued_prefix(&label, &token), Some("a-b"));
+        assert_eq!(issued_prefix(&label, &Token([b'b'; 64])), None);
+        assert_eq!(issued_prefix("web-abcdefghijkl", &token), None);
+
+        // An occupied label yields a sibling of the same length.
+        let second = register(label.clone()).await;
+        assert_ne!(second.hostname, hostname);
+        assert!(second.hostname.starts_with("a-b-"));
+        assert_eq!(second.hostname.len(), hostname.len());
+
+        drop(first);
+        assert_eq!(register(label).await.hostname, hostname);
     }
 }

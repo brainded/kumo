@@ -6,19 +6,30 @@ Use a dedicated share domain. Applications on wildcard subdomains can set cookie
 
 Both protocols share a TLS listener. Allow inbound TCP on the configured public port, with the original TLS connection reaching Kumo. Kumo accepts TLS 1.2 and 1.3, with HTTP/1.1 for HTTPS and `kiri-share/1` for publishers. Kumo checks the configured edge name, wildcard SAN, certificate dates and private key match at startup. Publisher and visitor clients verify the served certificate chain against their configured trust roots.
 
-Generate the token with `openssl rand -hex 32`. The secret file contains the hex value and an optional trailing newline. To rotate it, write a replacement with the same permissions and restart Kumo. Active publishers and routes end, and clients must use the replacement token. A normal restart with the same token lets stock Kiri reconnect and receive a fresh URL.
+Generate the token with `openssl rand -hex 32`. The secret file contains the hex value and an optional trailing newline. To rotate it, write a replacement with the same permissions and restart Kumo. Active publishers and routes end, and clients must use the replacement token and receive new URLs. A normal restart with the same token lets stock Kiri reconnect and keep its URL.
+
+Issued labels contain a tag keyed by the token. Any holder of the token can reclaim a released label it knows, so treat the token as authority over every share.
+
+Send SIGHUP after replacing the certificate and key files. New connections use the new certificate and existing ones continue. If the files are unusable, Kumo logs the error and keeps the certificate it has.
 
 ## Resource limits
 
 | Limit | Default | Behavior |
 | --- | --- | --- |
 | `max_connections` | 2048 | Includes TLS handshakes, publishers, API requests and visitors. Connections beyond the limit close before TLS. |
+| `max_connections_per_ip` | An eighth of `max_connections` (256) | Connections from one IPv4 address or IPv6 /64. Authenticated publishers do not count. Excess connections close before TLS. |
+| Publisher reserve | `max_sessions`, at most a quarter of `max_connections` (128) | Connections that HTTP clients cannot use, so publishers can still connect during a visitor surge. |
 | `max_sessions` | 128 | Authenticated publisher sessions. Exhaustion triggers a retryable disconnect. |
 | `max_streams` | 1024 | Active visitor streams across all publishers. Exhaustion returns 503. |
+| `max_streams_per_share` | A quarter of `max_streams` (256) | Active visitor streams for one share. Exhaustion returns 503 for that share. |
 | `stream_idle_secs` | 300 | Idle upstream streams and stalled visitor writes. Raise this for applications with long periods of inactivity. |
 | TLS handshake, publisher Hello, HTTP headers | 10 seconds each | Incomplete connections close. HTTP header timeout returns 408 when the TLS channel is writable. |
 | HTTP request head | 32 KiB, up to 100 headers | Requests that exceed the byte limit return 431. Ambiguous requests are rejected before opening a stream. |
 | Publisher heartbeat | Every 30 seconds | Kumo closes a session after 90 seconds without a valid reply. |
+
+The address limit relies on the source address Kumo sees. Behind a TCP load balancer, Docker's userland proxy or rootless Docker, all visitors can appear to share one address. Set `max_connections_per_ip` to `max_connections` in those deployments.
+
+A visitor that closes its connection, or only its sending side, ends its request and releases the stream.
 
 Each active stream has independent 256 KiB receive credit plus bounded HTTP and relay buffers. Window grants follow progress into the bounded HTTP pipe. Flow-control violations close the publisher session, which removes its route and cancels its streams. The limits bound simultaneous allocations. A single publisher link still carries all visitors to its share.
 

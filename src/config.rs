@@ -6,7 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -24,10 +26,16 @@ pub struct Config {
     pub token_file: PathBuf,
     #[serde(default = "default_connections")]
     pub max_connections: usize,
+    /// Zero selects one eighth of max_connections.
+    #[serde(default)]
+    pub max_connections_per_ip: usize,
     #[serde(default = "default_sessions")]
     pub max_sessions: usize,
     #[serde(default = "default_streams")]
     pub max_streams: usize,
+    /// Zero selects one quarter of max_streams.
+    #[serde(default)]
+    pub max_streams_per_share: usize,
     #[serde(default = "default_idle")]
     pub stream_idle_secs: u64,
 }
@@ -82,15 +90,22 @@ impl Config {
             "key_file",
             "token_file",
             "max_connections",
+            "max_connections_per_ip",
             "max_sessions",
             "max_streams",
+            "max_streams_per_share",
             "stream_idle_secs",
         ] {
             let key = format!("KUMO_{}", field.to_ascii_uppercase());
             match env::var(&key) {
                 Ok(value) => {
                     let value = match field {
-                        "public_port" | "max_connections" | "max_sessions" | "max_streams"
+                        "public_port"
+                        | "max_connections"
+                        | "max_connections_per_ip"
+                        | "max_sessions"
+                        | "max_streams"
+                        | "max_streams_per_share"
                         | "stream_idle_secs" => toml::Value::Integer(
                             value.parse().with_context(|| format!("invalid {key}"))?,
                         ),
@@ -133,10 +148,18 @@ impl Config {
             "edge_host must be outside a share_domain that leaves room for generated names"
         );
         ensure!(self.public_port > 0, "public_port must be positive");
+        if self.max_connections_per_ip == 0 {
+            self.max_connections_per_ip = (self.max_connections / 8).max(1);
+        }
+        if self.max_streams_per_share == 0 {
+            self.max_streams_per_share = (self.max_streams / 4).max(1);
+        }
         for (name, limit) in [
             ("max_connections", self.max_connections),
+            ("max_connections_per_ip", self.max_connections_per_ip),
             ("max_sessions", self.max_sessions),
             ("max_streams", self.max_streams),
+            ("max_streams_per_share", self.max_streams_per_share),
         ] {
             ensure!(
                 (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit),
@@ -151,7 +174,7 @@ impl Config {
     }
 }
 
-pub struct Token([u8; 64]);
+pub struct Token(pub(crate) [u8; 64]);
 
 impl Token {
     pub fn load(path: &Path) -> Result<Self> {
@@ -170,6 +193,16 @@ impl Token {
             return false;
         };
         bool::from(self.0.ct_eq(value))
+    }
+
+    /// Authenticate the issued share label made of `prefix` and `nonce`.
+    pub fn sign_label(&self, prefix: &str, nonce: &str) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC accepts any key size");
+        for part in ["kumo share label v1", prefix, nonce] {
+            mac.update(part.as_bytes());
+            mac.update(&[0]);
+        }
+        mac.finalize().into_bytes().into()
     }
 }
 

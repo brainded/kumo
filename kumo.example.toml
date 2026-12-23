@@ -9,4 +9,7 @@ token_file = "/run/secrets/kumo_token"
 max_connections = 2048
 max_sessions = 128
 max_streams = 1024
+# Unset or zero derives these from the totals above.
+# max_connections_per_ip = 256
+# max_streams_per_share = 256
 stream_idle_secs = 300

@@ -61,7 +61,13 @@ docker compose logs --tail=40 kumo
 curl --fail https://edge.example.net/readyz
 ```
 
-Copy renewed certificates into the mounted `tls` directory and restart with `docker compose restart kumo`. To rotate the token, replace `secrets/kumo_token` with a newly generated value using the same permissions, update the publishing machines, and restart. Kumo loads certificates and secrets at process start. See [security and operations](security.md).
+Copy renewed certificates into the mounted `tls` directory and reload them without interrupting shares. Use the same command in your Certbot deploy hook, after the two certificate `install` commands above.
+
+```sh
+docker compose kill -s HUP kumo
+```
+
+The log reports `TLS certificate reloaded`, or the reason Kumo kept the old certificate. To rotate the token, replace `secrets/kumo_token` with a newly generated value using the same permissions, update the publishing machines, and restart. Kumo loads the token and configuration only at process start. See [security and operations](security.md).
 
 ## Connect Kiri
 
@@ -88,5 +94,6 @@ Open the live HTTPS URL printed by Kiri. Start additional shares in separate pro
 | TLS fails before Kiri connects | Verify the edge address, DNS, certificate chain and time. A TLS-terminating reverse proxy may remove the publisher ALPN. For a private CA set `KIRI_SHARE_CA`. |
 | Status reports an invalid sign-in | Verify the protected token file and the `KIRI_SHARE_SERVER` and `KIRI_SHARE_CONFIG` overrides. Check whether the operator recently rotated the token. |
 | Live URL is unreachable | Verify wildcard DNS, the firewall and the wildcard SAN. The visitor must trust the same chain. |
-| Visitor gets 400, 404, 502 or 503 | A 400 indicates an invalid HTTP request or mismatched Host. A 404 indicates an inactive route. A 502 indicates a local service or tunnel failure. A 503 indicates exhausted stream capacity. |
-| A URL changes after reconnection | Use the latest live URL. Names are allocated for one publisher session. |
+| Visitor gets 400, 404, 502 or 503 | A 400 indicates an invalid HTTP request or mismatched Host. A 404 indicates an inactive route. A 502 indicates a local service or tunnel failure. A 503 indicates exhausted stream capacity for the share or the server. |
+| Visitors are disconnected during TLS under load | Check whether a proxy hides visitor addresses. If so, raise `max_connections_per_ip`. |
+| A URL changes | A new `kiri share` process or a rotated token allocates a new URL. Reconnects keep the existing one unless another live session holds it. |

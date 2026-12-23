@@ -2,18 +2,23 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     net::IpAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use kiri_share_proto::{INITIAL_WINDOW, MAX_CHUNK, Msg};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf,
+        WriteHalf, duplex, split,
+    },
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +26,9 @@ use crate::{metrics::Usage, protocol::invalid_frame};
 
 const PIPE_CAPACITY: usize = MAX_CHUNK;
 const OUTGOING_CAPACITY: usize = 64;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Heartbeat nonces start at one, so a probe reply never counts as a heartbeat.
+const PROBE_NONCE: u64 = 0;
 
 pub struct Outbound {
     pub frame: Vec<u8>,
@@ -33,8 +41,10 @@ pub struct Tunnel {
     next_id: AtomicU32,
     outgoing: mpsc::Sender<Outbound>,
     capacity: Arc<Semaphore>,
+    share_capacity: Arc<Semaphore>,
     idle: Duration,
     usage: Arc<Usage>,
+    pong: Notify,
     pub stop: CancellationToken,
 }
 
@@ -46,6 +56,7 @@ pub enum OpenError {
 impl Tunnel {
     pub fn new(
         capacity: Arc<Semaphore>,
+        share_limit: usize,
         idle: Duration,
         usage: Arc<Usage>,
     ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
@@ -55,8 +66,10 @@ impl Tunnel {
             next_id: AtomicU32::new(1),
             outgoing,
             capacity,
+            share_capacity: Arc::new(Semaphore::new(share_limit)),
             idle,
             usage,
+            pong: Notify::new(),
             stop: CancellationToken::new(),
         });
         (tunnel, writer)
@@ -82,31 +95,58 @@ impl Tunnel {
         ack.await.map_err(|_| disconnected())
     }
 
+    /// Whether the publisher still answers. A connection that vanished without
+    /// a FIN otherwise looks alive until the heartbeat expires.
+    pub async fn responds(&self) -> bool {
+        let pong = self.pong.notified();
+        tokio::pin!(pong);
+        pong.as_mut().enable();
+        let reply = async {
+            self.send(Msg::Ping(PROBE_NONCE)).await?;
+            pong.await;
+            Ok::<_, io::Error>(())
+        };
+        tokio::select! {
+            _ = self.stop.cancelled() => false,
+            result = timeout(PROBE_TIMEOUT, reply) => matches!(result, Ok(Ok(()))),
+        }
+    }
+
+    pub fn pong_received(&self) {
+        self.pong.notify_waiters();
+    }
+
     pub fn open(
         self: &Arc<Self>,
         remote: IpAddr,
         visitor_done: CancellationToken,
-    ) -> Result<DuplexStream, OpenError> {
+    ) -> Result<StreamPipe, OpenError> {
         if self.stop.is_cancelled() {
             return Err(OpenError::Unavailable);
         }
-        let permit = self
-            .capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| OpenError::Capacity)?;
+        let acquire = |limit: &Arc<Semaphore>| {
+            limit
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| OpenError::Capacity)
+        };
+        let permits = [acquire(&self.share_capacity)?, acquire(&self.capacity)?];
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| OpenError::Capacity)?;
         let stream = Arc::new(Stream::new(id));
         self.streams.lock().unwrap().insert(id, stream.clone());
         let registration = OpenStream {
             tunnel: self.clone(),
             id,
-            _permit: permit,
+            _permits: permits,
         };
         let (http, pipe) = duplex(PIPE_CAPACITY);
+        let http = StreamPipe {
+            pipe: http,
+            stream: stream.clone(),
+        };
         tokio::spawn(registration.run(stream, pipe, remote, visitor_done));
         Ok(http)
     }
@@ -193,6 +233,52 @@ struct Stream {
     incoming: Notify,
     credit: Notify,
     reset: CancellationToken,
+    /// The publisher's Close was relayed after all of its data.
+    finished: AtomicBool,
+}
+
+/// The HTTP side of a stream. Only a publisher Close reads as EOF. Any other
+/// ending is an error, so a truncated body never looks complete.
+pub struct StreamPipe {
+    pipe: DuplexStream,
+    stream: Arc<Stream>,
+}
+
+impl AsyncRead for StreamPipe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dest: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = dest.filled().len();
+        let result = Pin::new(&mut self.pipe).poll_read(cx, dest);
+        if matches!(result, Poll::Ready(Ok(())))
+            && dest.filled().len() == before
+            && dest.remaining() != 0
+            && !self.stream.finished.load(Ordering::Acquire)
+        {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        result
+    }
+}
+
+impl AsyncWrite for StreamPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.pipe).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
 }
 
 impl Stream {
@@ -208,6 +294,7 @@ impl Stream {
             incoming: Notify::new(),
             credit: Notify::new(),
             reset: CancellationToken::new(),
+            finished: AtomicBool::new(false),
         }
     }
 
@@ -264,6 +351,7 @@ impl Stream {
             };
             if buffer.is_empty() {
                 if closed {
+                    self.finished.store(true, Ordering::Release);
                     return pipe.shutdown().await;
                 }
                 self.incoming.notified().await;
@@ -287,7 +375,7 @@ impl Stream {
 struct OpenStream {
     tunnel: Arc<Tunnel>,
     id: u32,
-    _permit: OwnedSemaphorePermit,
+    _permits: [OwnedSemaphorePermit; 2],
 }
 
 impl OpenStream {
@@ -367,6 +455,7 @@ mod tests {
     async fn outbound_eof_does_not_wait_for_data_credit() {
         let (tunnel, mut outgoing) = Tunnel::new(
             Arc::new(Semaphore::new(1)),
+            1,
             Duration::from_secs(1),
             Arc::new(Usage::default()),
         );
