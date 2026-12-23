@@ -12,6 +12,17 @@ Issued labels contain a tag keyed by the token. Any holder of the token can recl
 
 Send SIGHUP after replacing the certificate and key files. New connections use the new certificate and existing ones continue. If the files are unusable, Kumo logs the error and keeps the certificate it has.
 
+## Password page
+
+`kiri share --auth` makes Kiri answer unauthenticated requests with an HTTP Basic challenge. When a browser navigates to such a share, Kumo shows a password page in place of that challenge. The page takes the passcode, or `user:password` when the share has a username. Other clients still receive Kiri's challenge and can send Basic credentials directly.
+
+Kiri checks the password on the publisher's machine. Kumo encrypts what the visitor entered into a cookie and presents it to Kiri on each request, so it keeps no list of passwords or sessions. The cookie uses AES-256-GCM with a key derived from the publisher token and works only for the hostname that issued it. It expires after 12 hours, when the share's password changes, or when the publisher token is rotated. Browsers keep it from scripts, and Kumo removes it before forwarding. Kiri strips the password itself before the request reaches the application. If you turn protection off on a live share in the Kiri app, the application can receive the old password in the Authorization header from browsers that already unlocked it.
+
+- Neither Kumo nor Kiri limits password attempts. Use a long random password, such as the output of `openssl rand -base64 18`.
+- Kumo answers `/.kumo/unlock` itself on every share hostname. Applications cannot use that path.
+- Kiri uses the Authorization header for the share password, so an application behind `--auth` cannot receive its own bearer tokens in that header.
+- Browsers do not apply credentials written into a link, as in `https://user:password@host/`. Visitors enter them on the page.
+
 ## Resource limits
 
 | Limit | Default | Behavior |

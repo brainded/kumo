@@ -84,7 +84,7 @@ kiri share status
 kiri share 3000
 ```
 
-Open the live HTTPS URL printed by Kiri. Start additional shares in separate processes with the same token. Use `--name demo --no-reserve` for a preferred name, or `--auth reader:PASSCODE` to require local HTTP Basic authentication. Each publisher process keeps its own share alive.
+Open the live HTTPS URL printed by Kiri. Start additional shares in separate processes with the same token. Use `--name demo --no-reserve` for a preferred name, or `--auth reader:PASSCODE` to require credentials, which browsers enter on Kumo's [password page](security.md#password-page). Each publisher process keeps its own share alive.
 
 ## Troubleshooting
 

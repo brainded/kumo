@@ -27,9 +27,10 @@ use crate::{
     http_io::{self, MAX_HEAD},
     session::Publishers,
     tunnel::OpenError,
+    unlock,
 };
 
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 #[derive(Clone, Copy)]
 pub struct RequestContext<'a> {
@@ -109,6 +110,15 @@ async fn respond(
     let Some(tunnel) = context.publishers.route(context.hostname) else {
         return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
     };
+    let authority = if context.public_port == 443 {
+        context.hostname.to_owned()
+    } else {
+        format!("{}:{}", context.hostname, context.public_port)
+    };
+    if req.uri().path() == unlock::PATH {
+        return unlock::submit(req, context.hostname, &authority, context.token).await;
+    }
+    let gate = unlock::Gate::admit(&mut req, context.hostname, context.token);
     let mut websocket = None;
     if req.headers().contains_key(UPGRADE) || connection_has_upgrade(req.headers()) {
         let Some(accept) = websocket_accept(&req) else {
@@ -166,6 +176,9 @@ async fn respond(
     let Ok(mut res) = send.send_request(req).await else {
         return bad_gateway();
     };
+    if let Some(page) = gate.respond(&mut res, &authority) {
+        return page;
+    }
     let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switching {
         let Some((visitor, accept)) = websocket else {
@@ -352,7 +365,11 @@ fn response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
     body_response(status, "application/json", value.to_string())
 }
 
-fn body_response(status: StatusCode, content_type: &'static str, value: String) -> Response<Body> {
+pub fn body_response(
+    status: StatusCode,
+    content_type: &'static str,
+    value: String,
+) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)

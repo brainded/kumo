@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 EDGE = "edge.kumo.test"
 DOMAIN = "share.kumo.test"
@@ -836,6 +836,114 @@ def certificate_reload(fixture):
     print("Loopback certificate reload: SIGHUP served the new certificate and kept shares online")
 
 
+BROWSER = [("Accept", "text/html,application/xhtml+xml"), ("Sec-Fetch-Mode", "navigate")]
+UNLOCK = "/.kumo/unlock"
+
+
+def unlock(fixture, host, password, path="/", headers=()):
+    """Submit the password form and return the status, headers and Cookie value."""
+    body = urlencode({"next": path, "password": password}).encode()
+    status, fields, _ = https(fixture, host, UNLOCK, method="POST", body=body, headers=[
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Content-Length", str(len(body))), *headers,
+    ])
+    return status, fields, (fields["Set-Cookie"] or "").split(";")[0]
+
+
+def password_page(fixture):
+    """Exercise the page against a publisher that answers like `kiri share --auth`."""
+    challenge = 'Basic realm="Kiri Share", charset="UTF-8"'
+    denied = (f"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n"
+              "Content-Type: text/plain; charset=utf-8\r\nContent-Length: 13\r\n"
+              "Connection: close\r\n\r\nUnauthorized\n").encode()
+    granted = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ninside"
+
+    with fixture.server(RUST_LOG="trace"), publish(fixture) as (publisher, host), ThreadPoolExecutor(1) as pool:
+        def visit(headers=(), accepts=b"Basic " + base64.b64encode(b":mist"), response=None, path="/"):
+            pending = pool.submit(https, fixture, host, path, headers=headers)
+            while (message := receive(publisher))[0] != 4:
+                pass
+            stream, head = message[1][:4], b""
+            while b"\r\n\r\n" not in head:
+                kind, payload = receive(publisher)
+                assert kind == 5 and payload[:4] == stream
+                head += payload[4:]
+            allowed = b"authorization: " + accepts + b"\r\n" in head
+            reply = response or (granted if allowed else denied)
+            publisher.sendall(frame(5, stream + reply) + frame(7, stream))
+            return *pending.result(timeout=5), head
+
+        # Browsers get the page. It carries no challenge that would open a prompt.
+        status, headers, body, _ = visit(BROWSER, path="/app?a='&b=1")
+        assert status == 401 and headers["WWW-Authenticate"] is None
+        assert headers["Content-Type"].startswith("text/html") and headers["Cache-Control"] == "no-store"
+        assert b'value="/app?a=&#39;&amp;b=1"' in body and host.encode() in body and b"{{" not in body
+        # Other clients keep the challenge, except scripts running in a page.
+        for headers in ([], [("Accept", "*/*")]):
+            status, fields, body, _ = visit(headers)
+            assert (status, fields["WWW-Authenticate"], body) == (401, challenge, b"Unauthorized\n")
+        status, fields, body, _ = visit([("Accept", "text/html"), ("Sec-Fetch-Mode", "cors")])
+        assert (status, fields["WWW-Authenticate"], body) == (401, None, b"Unauthorized\n")
+        # An application's own Basic challenge is left alone.
+        own = b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="app"\r\nContent-Length: 0\r\n\r\n'
+        assert visit(BROWSER, response=own)[1]["WWW-Authenticate"] == 'Basic realm="app"'
+
+        status, fields, cookie = unlock(fixture, host, "mist", "/app?q=1")
+        assert (status, fields["Location"]) == (303, "/app?q=1")
+        assert "mist" not in cookie and base64.b64encode(b":mist").decode() not in cookie
+        for attribute in ("Path=/", "Secure", "HttpOnly", "SameSite=Lax"):
+            assert attribute in fields["Set-Cookie"]
+        # Kiri gets the password. The application's cookies pass without Kumo's.
+        status, _, body, head = visit([*BROWSER, ("Cookie", f"a=1; {cookie}; b=2")])
+        assert (status, body) == (200, b"inside")
+        assert b"cookie: a=1; b=2\r\n" in head and b"kumo" not in head.lower().replace(host.encode(), b"")
+
+        # Kiri rejects a wrong password, which returns the page and clears the cookie.
+        wrong = unlock(fixture, host, "fog")[2]
+        status, headers, body, _ = visit([*BROWSER, ("Cookie", wrong)])
+        assert status == 401 and "didn’t work".encode() in body and "Max-Age=0" in headers["Set-Cookie"]
+        # One field also accepts USER:PASS.
+        reader = unlock(fixture, host, "reader:mist")[2]
+        accepts = b"Basic " + base64.b64encode(b"reader:mist")
+        assert visit([*BROWSER, ("Cookie", reader)], accepts)[0] == 200
+
+        # Kumo answers these itself, so nothing reaches the publisher.
+        for path in ("//evil.test/", "https://evil.test/", "/\\evil.test", "/\t/evil.test"):
+            assert unlock(fixture, host, "mist", path)[1]["Location"] == "/"
+        assert unlock(fixture, host, "mist", headers=[("Sec-Fetch-Site", "cross-site")])[0] == 403
+        for password in ("", "p" * 1025, "p" * 20000):
+            status, _, cookie = unlock(fixture, host, password)
+            assert (status, cookie) == (401, "")
+        status, headers, _ = https(fixture, host, UNLOCK)
+        assert (status, headers["Location"]) == (303, "/")
+    print("Simulated publisher: password page, unlock cookie, rejection, and safe redirects passed")
+
+
+def stock_password_page(fixture, kiri):
+    app = CompatibilityApp
+    with fixture.server(), local_http("", app) as port:
+        for auth, password in (("loopback-pass", "loopback-pass"), ("reader:loopback:pass", "reader:loopback:pass")):
+            with share(fixture, kiri, port, "--auth", auth) as url:
+                host = urlsplit(url).hostname
+                hits = app.auth_hits
+                status, headers, body = https(fixture, host, "/protected", headers=BROWSER)
+                assert status == 401 and b"<form" in body and headers["WWW-Authenticate"] is None
+                wrong = unlock(fixture, host, "nope", "/protected")[2]
+                status, _, body = https(fixture, host, "/protected", headers=[*BROWSER, ("Cookie", wrong)])
+                assert status == 401 and "didn’t work".encode() in body
+                assert app.auth_hits == hits, "a rejected visitor reached the application"
+                status, headers, cookie = unlock(fixture, host, password, "/protected")
+                assert (status, headers["Location"]) == (303, "/protected")
+                opened = [("Cookie", cookie)]
+                assert https(fixture, host, "/protected", headers=[*BROWSER, *opened])[2] == b"authorized"
+                payload = b"sample"
+                assert https(fixture, host, method="POST", body=payload, headers=[
+                    ("Content-Length", str(len(payload))), *opened,
+                ])[2] == f"POST {hashlib.sha256(payload).hexdigest()}".encode()
+                websocket(fixture, host, opened)
+    print("Stock Kiri password page: passcode and user:password unlocked HTTP, uploads and WebSocket")
+
+
 def deadlines(fixture):
     with fixture.server(), dial(fixture) as publisher, dial(fixture, EDGE, "http/1.1") as partial:
         with socket.create_connection(("127.0.0.1", fixture.port), timeout=5) as raw:
@@ -907,6 +1015,7 @@ def main():
         truncation(fixture)
         fairness(fixture)
         certificate_reload(fixture)
+        password_page(fixture)
         deadlines(fixture)
         rotation(fixture)
         if args.kiri:
@@ -914,6 +1023,7 @@ def main():
             stock_http(fixture, args.kiri.resolve())
             stock_concurrency(fixture, args.kiri.resolve())
             stock_reliability(fixture, args.kiri.resolve())
+            stock_password_page(fixture, args.kiri.resolve())
             stock_reconnect(fixture, args.kiri.resolve())
 
 

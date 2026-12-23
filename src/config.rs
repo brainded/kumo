@@ -204,6 +204,13 @@ impl Token {
         }
         mac.finalize().into_bytes().into()
     }
+
+    /// Derive the key that encrypts unlock cookies.
+    pub fn unlock_key(&self) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC accepts any key size");
+        mac.update(b"kumo unlock cookie v1\0");
+        mac.finalize().into_bytes().into()
+    }
 }
 
 impl Drop for Token {

@@ -8,6 +8,7 @@ description = "Self-hosted server for Kiri Share"
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
