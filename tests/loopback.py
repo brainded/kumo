@@ -219,23 +219,14 @@ def kiri_environment(fixture):
 
 
 @contextmanager
-def share(fixture, kiri, port, *flags):
+def share_process(fixture, kiri, port, *flags):
     env = kiri_environment(fixture)
     with subprocess.Popen(
         [kiri, "share", str(port), "--json", *flags], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as process:
         try:
-            deadline = time.monotonic() + 15
-            while line := read_line(process.stdout, max(0, deadline - time.monotonic())):
-                event = json.loads(line)
-                if event["event"] == "live":
-                    yield event["url"]
-                    break
-                if event["event"] == "ended":
-                    raise AssertionError(f"share ended: {event.get('reason')}")
-            else:
-                raise AssertionError("Kiri exited without a live event")
+            yield process
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -245,6 +236,24 @@ def share(fixture, kiri, port, *flags):
                 process.kill()
                 process.communicate()
                 raise
+
+
+def next_url(process):
+    deadline = time.monotonic() + 15
+    while line := read_line(process.stdout, max(0, deadline - time.monotonic())):
+        event = json.loads(line)
+        if event["event"] == "live":
+            return event["url"]
+        if event["event"] == "ended":
+            raise AssertionError(f"share ended: {event.get('reason')}")
+    raise AssertionError("Kiri exited without a live event")
+
+
+@contextmanager
+def share(fixture, kiri, port, *flags):
+    with share_process(fixture, kiri, port, *flags) as process:
+        yield next_url(process)
+
 
 
 def stock_handshake(fixture, kiri):
@@ -578,6 +587,130 @@ def stock_reliability(fixture, kiri):
 
 
 
+def security(fixture):
+    with fixture.server(RUST_LOG="trace"), dial(fixture) as publisher:
+        auth = [("Authorization", f"Bearer {fixture.token}")]
+        publisher.sendall(hello(fixture.token))
+        _, welcome = receive(publisher)
+        size = struct.unpack_from("<I", welcome)[0]
+        host = urlsplit(welcome[4:4 + size].decode()).hostname
+
+        assert https(fixture, EDGE, "/healthz")[0] == 200
+        assert https(fixture, EDGE, "/readyz")[0] == 200
+        assert https(fixture, EDGE, "/metrics")[0] == 401
+        assert https(fixture, EDGE, "/v1/whoami", headers=[("Authorization", "Bearer invalid")])[0] == 401
+        metrics = https(fixture, EDGE, "/metrics", headers=auth)[2]
+        assert b"kumo_active_sessions 1\n" in metrics
+        assert b"kumo_active_streams 0\n" in metrics
+        assert b"kumo_monthly_tunnel_bytes 0\n" in metrics
+        assert https(fixture, EDGE, "/v1/report", method="POST")[0] == 404
+
+        for headers in [
+            [],
+            [("Host", host), ("Host", host)],
+            [("Host", EDGE)],
+            [("Host", host), ("Content-Length", "5"), ("Content-Length", "5")],
+            [("Host", host), ("Content-Length", "5"), ("Transfer-Encoding", "chunked")],
+        ]:
+            assert raw_http(fixture, host, "GET", "/", headers)[0] == 400
+        assert raw_http(fixture, host, "GET", f"https://{host}/", [("Host", host)])[0] == 400
+        assert raw_http(fixture, host, "CONNECT", f"{host}:443", [("Host", host)])[0] == 400
+        assert https(fixture, host, headers=[("x-oversized", "a" * (32 * 1024))])[0] == 431
+
+        for hostname, alpn in [(EDGE, None), (host, "kiri-share/1"), (host, "h2"),
+                               ("elsewhere.kumo.test", "http/1.1")]:
+            try:
+                with dial(fixture, hostname, alpn):
+                    raise AssertionError("invalid SNI/ALPN route accepted")
+            except (ssl.SSLError, ConnectionResetError):
+                pass
+
+        with dial(fixture, host, "http/1.1") as visitor:
+            visitor.sendall(
+                f"GET /first HTTP/1.1\r\nHost: {host}\r\n\r\n"
+                f"GET /second HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+            )
+            assert (opened := receive(publisher))[0] == 4
+            stream = opened[1][:4]
+            kind, data = receive(publisher)
+            assert kind == 5 and data[:4] == stream and b"/first" in data and b"/second" not in data
+            publisher.sendall(frame(8, stream))
+            response = http.client.HTTPResponse(visitor)
+            response.begin()
+            assert response.status == 502
+        report = json.loads(https(fixture, EDGE, "/v1/whoami", headers=auth)[2])
+        assert report["usage"]["used"] == len(data) - 4
+
+        with dial(fixture, host, "http/1.1") as visitor:
+            visitor.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            assert (opened := receive(publisher))[0] == 4
+            stream = opened[1][:4]
+            assert receive(publisher)[0] == 5
+            # Granting more than the total outstanding bytes violates credit.
+            publisher.sendall(frame(6, stream + struct.pack("<I", 256 * 1024)))
+            response = http.client.HTTPResponse(visitor)
+            response.begin()
+            assert response.status == 502
+        eventually(lambda: https(fixture, host)[0] == 404)
+    print("Defensive loopback checks: Host, framing, ALPN, usage, Reset, invalid credit, and route cleanup passed")
+
+
+def deadlines(fixture):
+    with fixture.server(), dial(fixture) as publisher, dial(fixture, EDGE, "http/1.1") as partial:
+        with socket.create_connection(("127.0.0.1", fixture.port), timeout=5) as raw:
+            partial.sendall(b"GET /healthz HTTP/1.1\r\n")
+            for sock in (publisher, raw, partial):
+                sock.settimeout(14)
+            started = time.monotonic()
+            for sock in (publisher, raw):
+                try:
+                    assert not sock.recv(1)
+                except ConnectionResetError:
+                    pass
+            elapsed = time.monotonic() - started
+            assert 8 < elapsed < 14, elapsed
+            reply = http.client.HTTPResponse(partial)
+            reply.begin()
+            assert reply.status == 408
+    print("Loopback deadlines: TLS, publisher Hello, and HTTP head timeouts passed")
+
+
+def rotation(fixture):
+    previous = fixture.token
+    with fixture.server(), dial(fixture) as publisher:
+        publisher.sendall(hello(previous))
+        assert receive(publisher)[0] == 2
+    fixture.token = secrets.token_hex(32)
+    fixture.token_file.write_text(fixture.token + "\n")
+    with fixture.server():
+        assert https(fixture, EDGE, "/v1/whoami", headers=[("Authorization", f"Bearer {previous}")])[0] == 401
+        with dial(fixture) as publisher:
+            publisher.sendall(hello(previous))
+            assert receive(publisher)[0] == 3
+        assert https(fixture, EDGE, "/v1/whoami", headers=[("Authorization", f"Bearer {fixture.token}")])[0] == 200
+    print("Loopback token rotation: old credentials rejected after restart")
+
+
+
+def stock_reconnect(fixture, kiri):
+    with socket.socket() as slot:
+        slot.bind(("127.0.0.1", 0))
+        listen = f"127.0.0.1:{slot.getsockname()[1]}"
+    with local_http("reconnected") as port, fixture.server(KUMO_LISTEN=listen) as first:
+        with share_process(fixture, kiri, port) as publisher:
+            previous = urlsplit(next_url(publisher)).hostname
+            assert https(fixture, previous)[0] == 200
+            first.terminate()
+            assert first.wait(timeout=8) == 0
+            with fixture.server(KUMO_LISTEN=listen):
+                current = urlsplit(next_url(publisher)).hostname
+                assert current != previous
+                assert https(fixture, current)[0] == 200
+                assert https(fixture, previous)[0] == 404
+    print("Stock Kiri recovery: publisher reconnected with a new routable URL after Kumo restarted")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/kumo"))
@@ -588,11 +721,15 @@ def main():
         foundation(fixture)
         protocol(fixture)
         half_close(fixture)
+        security(fixture)
+        deadlines(fixture)
+        rotation(fixture)
         if args.kiri:
             stock_handshake(fixture, args.kiri.resolve())
             stock_http(fixture, args.kiri.resolve())
             stock_concurrency(fixture, args.kiri.resolve())
             stock_reliability(fixture, args.kiri.resolve())
+            stock_reconnect(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":

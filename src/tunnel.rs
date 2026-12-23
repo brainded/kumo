@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::protocol::invalid_frame;
+use crate::{metrics::Usage, protocol::invalid_frame};
 
 const PIPE_CAPACITY: usize = MAX_CHUNK;
 const OUTGOING_CAPACITY: usize = 64;
@@ -25,6 +25,7 @@ const OUTGOING_CAPACITY: usize = 64;
 pub struct Outbound {
     pub frame: Vec<u8>,
     pub written: oneshot::Sender<()>,
+    pub data_bytes: usize,
 }
 
 pub struct Tunnel {
@@ -33,6 +34,7 @@ pub struct Tunnel {
     outgoing: mpsc::Sender<Outbound>,
     capacity: Arc<Semaphore>,
     idle: Duration,
+    usage: Arc<Usage>,
     pub stop: CancellationToken,
 }
 
@@ -42,7 +44,11 @@ pub enum OpenError {
 }
 
 impl Tunnel {
-    pub fn new(capacity: Arc<Semaphore>, idle: Duration) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
+    pub fn new(
+        capacity: Arc<Semaphore>,
+        idle: Duration,
+        usage: Arc<Usage>,
+    ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
         let (outgoing, writer) = mpsc::channel(OUTGOING_CAPACITY);
         let tunnel = Arc::new(Self {
             streams: Mutex::new(HashMap::new()),
@@ -50,6 +56,7 @@ impl Tunnel {
             outgoing,
             capacity,
             idle,
+            usage,
             stop: CancellationToken::new(),
         });
         (tunnel, writer)
@@ -59,8 +66,17 @@ impl Tunnel {
         let mut frame = Vec::new();
         msg.encode(&mut frame);
         let (written, ack) = oneshot::channel();
+        let data_bytes = if let Msg::Data { data, .. } = msg {
+            data.len()
+        } else {
+            0
+        };
         self.outgoing
-            .send(Outbound { frame, written })
+            .send(Outbound {
+                frame,
+                written,
+                data_bytes,
+            })
             .await
             .map_err(|_| disconnected())?;
         ack.await.map_err(|_| disconnected())
@@ -95,6 +111,12 @@ impl Tunnel {
         Ok(http)
     }
 
+    pub fn record_sent(&self, bytes: usize) {
+        if bytes != 0 {
+            self.usage.record(bytes);
+        }
+    }
+
     pub fn receive(&self, msg: WireStream<'_>) -> io::Result<()> {
         let id = msg.id();
         if id == 0 || id >= self.next_id.load(Ordering::Relaxed) {
@@ -118,8 +140,13 @@ impl Tunnel {
                 state.receive_credit -= data.len() as u32;
                 state.incoming.extend(data);
                 stream.incoming.notify_one();
+                drop(state);
+                self.usage.record(data.len());
             }
             WireStream::Window(_, credit) => {
+                if credit == 0 {
+                    return Err(invalid_frame());
+                }
                 let mut state = stream.state.lock().unwrap();
                 state.send_credit = state
                     .send_credit

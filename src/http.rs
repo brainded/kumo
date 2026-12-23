@@ -22,7 +22,12 @@ use tokio::{io::copy_bidirectional, net::TcpStream};
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Token, session::Publishers, tunnel::OpenError};
+use crate::{
+    config::Token,
+    http_io::{self, MAX_HEAD},
+    session::Publishers,
+    tunnel::OpenError,
+};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -35,12 +40,18 @@ pub struct RequestContext<'a> {
     pub token: &'a Token,
     pub publishers: &'a Publishers,
     pub stop: &'a CancellationToken,
+    pub active_connections: usize,
+    pub write_timeout: Duration,
 }
 
-pub async fn serve(
-    tls: TlsStream<TcpStream>,
-    context: RequestContext<'_>,
-) -> Result<(), hyper::Error> {
+pub async fn serve(tls: TlsStream<TcpStream>, context: RequestContext<'_>) -> anyhow::Result<()> {
+    let io = tokio::select! {
+        _ = context.stop.cancelled() => return Ok(()),
+        io = http_io::accept(tls, context.write_timeout) => io?,
+    };
+    let Some(io) = io else {
+        return Ok(());
+    };
     let upgrade = Mutex::new(None);
     let visitor_done = CancellationToken::new();
     let _cancel_stream = visitor_done.clone().drop_guard();
@@ -50,10 +61,10 @@ pub async fn serve(
     let connection = http1::Builder::new()
         .keep_alive(false)
         .half_close(true)
-        .max_buf_size(32 * 1024)
+        .max_buf_size(MAX_HEAD)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
-        .serve_connection(TokioIo::new(tls), service)
+        .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
     tokio::select! {
         _ = context.stop.cancelled() => return Ok(()),
@@ -91,7 +102,7 @@ async fn respond(
     }
 
     if context.edge {
-        return account(&req, context.token);
+        return account(&req, context);
     }
     let Some(tunnel) = context.publishers.route(context.hostname) else {
         return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
@@ -115,7 +126,10 @@ async fn respond(
     let forwarded: Vec<_> = req
         .headers()
         .keys()
-        .filter(|name| name.as_str() == "forwarded" || name.as_str().starts_with("x-forwarded-"))
+        .filter(|name| {
+            matches!(name.as_str(), "forwarded" | "x-real-ip")
+                || name.as_str().starts_with("x-forwarded-")
+        })
         .cloned()
         .collect();
     for name in forwarded {
@@ -138,7 +152,7 @@ async fn respond(
         }
     };
     let Ok((mut send, connection)) = client::Builder::new()
-        .max_buf_size(32 * 1024)
+        .max_buf_size(MAX_HEAD)
         .handshake(TokioIo::new(pipe))
         .await
     else {
@@ -274,25 +288,45 @@ fn strip_hop_headers(headers: &mut HeaderMap) -> bool {
     true
 }
 
-fn account(req: &Request<Incoming>, token: &Token) -> Response<Body> {
-    if req.method() != Method::GET
-        || req.uri().path_and_query().map(|p| p.as_str()) != Some("/v1/whoami")
-    {
+fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Body> {
+    let path = req.uri().path_and_query().map(|p| p.as_str());
+    if req.method() != Method::GET {
         return response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
     }
-    let mut auth = req.headers().get_all(AUTHORIZATION).iter();
-    let accepted = auth.next().is_some_and(|value| {
-        let value = value.as_bytes();
+    match path {
+        Some("/healthz") => return response(StatusCode::OK, json!({"status": "ok"})),
+        Some("/readyz") if context.stop.is_cancelled() => {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "stopping"}),
+            );
+        }
+        Some("/readyz") => return response(StatusCode::OK, json!({"status": "ready"})),
+        Some("/v1/whoami" | "/metrics") => {}
+        _ => return response(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+    }
+    let accepted = single_header(req.headers(), AUTHORIZATION).is_some_and(|value| {
         value
             .get(..7)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
-            && token.matches(&value[7..])
+            && context.token.matches(&value[7..])
     });
-    if !accepted || auth.next().is_some() {
+    if !accepted {
         return response(
             StatusCode::UNAUTHORIZED,
             json!({"error": "authentication failed"}),
         );
+    }
+    let publishers = context.publishers;
+    let used = publishers.usage.current();
+    if path == Some("/metrics") {
+        let metrics = format!(
+            "# TYPE kumo_active_connections gauge\nkumo_active_connections {}\n             # TYPE kumo_active_sessions gauge\nkumo_active_sessions {}\n             # TYPE kumo_active_streams gauge\nkumo_active_streams {}\n             # TYPE kumo_monthly_tunnel_bytes gauge\nkumo_monthly_tunnel_bytes {used}\n",
+            context.active_connections,
+            publishers.active_sessions(),
+            publishers.active_streams(),
+        );
+        return body_response(StatusCode::OK, "text/plain; version=0.0.4", metrics);
     }
     response(
         StatusCode::OK,
@@ -300,7 +334,7 @@ fn account(req: &Request<Incoming>, token: &Token) -> Response<Body> {
             "login": "kumo",
             "trust": 0,
             "limits": {"tunnels": null, "rate": 0, "warning": false},
-            "usage": {"used": 0, "cap": u64::MAX}
+            "usage": {"used": used, "cap": u64::MAX}
         }),
     )
 }
@@ -313,12 +347,16 @@ fn bad_gateway() -> Response<Body> {
 }
 
 fn response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+    body_response(status, "application/json", value.to_string())
+}
+
+fn body_response(status: StatusCode, content_type: &'static str, value: String) -> Response<Body> {
     Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, content_type)
         .header(CONNECTION, "close")
         .body(
-            Full::new(Bytes::from(value.to_string()))
+            Full::new(Bytes::from(value))
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         )

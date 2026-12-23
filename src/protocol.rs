@@ -32,8 +32,11 @@ impl FrameReader {
             }
             self.filled += n;
             if self.frame.len() == 4 && self.filled == 4 {
-                let size = proto::frame_len(self.frame.as_slice().try_into().unwrap())
-                    .map_err(|_| invalid_frame())?;
+                let header: &[u8; 4] = self.frame.as_slice().try_into().unwrap();
+                if u32::from_le_bytes(*header) > (proto::MAX_FRAME - 4) as u32 {
+                    return Err(invalid_frame());
+                }
+                let size = proto::frame_len(header).map_err(|_| invalid_frame())?;
                 self.frame.resize(size, 0);
             }
         }

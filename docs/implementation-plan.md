@@ -8,7 +8,7 @@
 | 3 | Fetch a local service over HTTPS through a real CLI tunnel | Complete |
 | 4 | Route at least five concurrent shares and isolate cleanup | Complete |
 | 5 | Automate HTTP methods, streaming, WebSocket, cancellations and local auth | Complete |
-| 6 | Verify timeouts, resource limits, rotation, health and metrics | Pending |
+| 6 | Verify timeouts, resource limits, rotation, health and metrics | Complete |
 | 7 | Verify Docker and Compose and document deployment | Pending |
 | 8 | Run release gates and publish local release documentation | Pending |
 

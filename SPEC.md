@@ -20,6 +20,8 @@ Deploy a single Rust process on a VPS. Provide a container image and a Compose e
 | `cert_file`, `key_file` | `/run/tls/fullchain.pem`, `/run/tls/key.pem` | PEM chain and private key |
 | `token_file` | `/run/secrets/kumo_token` | One operator-generated random token, at least 32 random bytes encoded as hex |
 | `public_port` | `443` | HTTPS port in visitor URLs and accepted Host values, independent of the bind port |
+| `max_connections` | `2048` | Combined TLS, publisher, API and visitor connection capacity |
+| `stream_idle_secs` | `300` | Idle stream and blocked visitor write timeout in seconds |
 | `max_sessions` | `128` | Process capacity, configurable |
 | `max_streams` | `1024` | Concurrent visitor streams across all sessions, configurable |
 
@@ -87,13 +89,13 @@ Use a maintained HTTP/1.1 parser. Bind each visitor connection to one route. For
 
 - Allocate a fresh nonzero u32 stream ID per visitor within a session. Send `Open` with the peer IP before request bytes. Never reuse a live ID.
 - Parse length-prefixed frames incrementally. Reject lengths above `MAX_FRAME` (64 KiB) before allocation. Split `Data` into at most 32 KiB payloads.
-- Track independent 256 KiB initial credit in each direction per stream. Deduct payload bytes before sending. Grant `Window` only as bytes drain to the destination. Check arithmetic and enforce receive credit. Bound queues and schedule streams fairly so one stalled visitor cannot block other streams or heartbeats.
-- `Close` ends one direction after queued data drains. Release after both halves close. `Reset` cancels both directions immediately. Ignore late teardown for a completed stream. Terminate a session on malformed framing or illegal session messages.
+- Track independent 256 KiB initial credit in each direction per stream. Deduct payload bytes before sending. Grant `Window` only as bytes drain into the destination’s bounded HTTP pipe. Check arithmetic and enforce receive credit. Bound queues and schedule streams fairly so one stalled visitor cannot block other streams or heartbeats.
+- `Close` ends one direction after queued data drains. Release after both halves close. `Reset` cancels both directions immediately. Ignore in-flight frames from allocated streams that already completed or reset. Terminate a session on malformed framing or illegal session messages.
 - Return 502 on upstream failure before response headers, otherwise close the visitor connection. Return 503 when stream capacity is exhausted. Bound TLS handshakes, incomplete headers and idle streams with timeouts. Limit headers to 32 KiB and allow 10 seconds to receive them.
 
 ## Account API
 
-Support only `GET /v1/whoami` on the edge hostname with `Authorization: Bearer <token>`. Use HTTP/1.1, JSON, explicit Content-Length and Connection: close. Return 401 with a generic JSON error for failed authentication and 404 for unsupported routes.
+Support `GET /v1/whoami` on the edge hostname with `Authorization: Bearer <token>`. Use HTTP/1.1, JSON, explicit Content-Length and Connection: close. Return 401 with a generic JSON error for failed authentication and 404 for unsupported routes.
 
 Example 200 response at the start of a month:
 
@@ -109,6 +111,8 @@ Example 200 response at the start of a month:
 Count Data payload bytes in both directions since the later of process start or the start of the UTC month. This counter is informational and resets on restart. The CLI interprets a nonnumeric tunnel limit as unlimited. Process capacity still applies. Plain `kiri share status` shows limits. Its JSON mode reports sign-in, server and login only.
 
 ## Operations and release tests
+
+The edge also serves unauthenticated `GET /healthz` and `GET /readyz` and a bearer-authenticated `GET /metrics`. The metrics expose current connection, publisher and stream counts and the monthly Data byte gauge. The account and operational paths have no special meaning on visitor hostnames. See the [security and operations guide](docs/security.md).
 
 Keep state in memory. Log session lifecycle, aggregate counts and error categories. Never log credentials, request contents, query strings, device identifiers or raw protocol frames. Rotate the token by replacing the secret and restarting. All old sessions end and the previous token must fail.
 

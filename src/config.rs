@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +69,8 @@ pub fn under_domain(host: &str, domain: &str) -> bool {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path).context("read configuration")?;
+        let raw = String::from_utf8(read_file(path, 64 * 1024).context("read configuration")?)
+            .map_err(|_| anyhow::anyhow!("configuration must be UTF-8"))?;
         let mut table: toml::Table =
             toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid TOML configuration"))?;
         for field in [
@@ -153,18 +155,11 @@ pub struct Token([u8; 64]);
 
 impl Token {
     pub fn load(path: &Path) -> Result<Self> {
-        let file = fs::File::open(path).context("open token file")?;
-        ensure!(
-            file.metadata()?.is_file(),
-            "token file must be a regular file"
-        );
-        let mut raw = String::new();
-        file.take(129)
-            .read_to_string(&mut raw)
-            .map_err(|_| anyhow::anyhow!("read token file"))?;
+        let raw = Zeroizing::new(read_file(path, 128).context("read token file")?);
+        let raw = std::str::from_utf8(&raw).map_err(|_| anyhow::anyhow!("invalid token file"))?;
         let value = raw.trim();
         ensure!(
-            raw.len() <= 128 && value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
             "token file must contain 64 hexadecimal digits"
         );
         Ok(Self(value.as_bytes().try_into()?))
@@ -176,6 +171,21 @@ impl Token {
         };
         bool::from(self.0.ct_eq(value))
     }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(fs::metadata(path)?.is_file(), "expected a regular file");
+    let file = fs::File::open(path)?;
+    let mut contents = Vec::new();
+    file.take(limit + 1).read_to_end(&mut contents)?;
+    ensure!(contents.len() as u64 <= limit, "file exceeds size limit");
+    Ok(contents)
 }
 
 #[cfg(test)]

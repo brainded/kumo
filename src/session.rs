@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{Config, Token},
+    metrics::Usage,
     protocol::{FrameReader, invalid_frame, send, send_encoded},
     tunnel::{Outbound, Tunnel, WireStream},
 };
@@ -30,6 +31,9 @@ pub struct Publishers {
     names: Mutex<HashMap<String, Option<Arc<Tunnel>>>>,
     limit: Semaphore,
     streams: Arc<Semaphore>,
+    pub usage: Arc<Usage>,
+    max_sessions: usize,
+    max_streams: usize,
 }
 
 impl Publishers {
@@ -38,11 +42,22 @@ impl Publishers {
             names: Mutex::new(HashMap::new()),
             limit: Semaphore::new(limit),
             streams: Arc::new(Semaphore::new(streams)),
+            usage: Arc::new(Usage::default()),
+            max_sessions: limit,
+            max_streams: streams,
         }
     }
 
     pub fn route(&self, hostname: &str) -> Option<Arc<Tunnel>> {
         self.names.lock().unwrap().get(hostname).cloned().flatten()
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.max_sessions - self.limit.available_permits()
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.max_streams - self.streams.available_permits()
     }
 
     fn register(&self, name: &str, domain: &str) -> Result<Registration<'_>> {
@@ -167,6 +182,7 @@ pub async fn accept(
     let (tunnel, outgoing) = Tunnel::new(
         publishers.streams.clone(),
         Duration::from_secs(config.stream_idle_secs),
+        publishers.usage.clone(),
     );
     let _cancel_streams = tunnel.stop.clone().drop_guard();
     registration.publish(tunnel.clone());
@@ -186,7 +202,7 @@ async fn run(
     let (reader, writer) = split(tls);
     let heartbeat = Mutex::new(Heartbeat::new());
     tokio::select! {
-        result = write_frames(writer, outgoing, stop) => result,
+        result = write_frames(writer, outgoing, tunnel, stop) => result,
         result = read_frames(reader, frames, tunnel, &heartbeat) => result,
         result = ping(tunnel, &heartbeat) => result,
     }
@@ -195,6 +211,7 @@ async fn run(
 async fn write_frames(
     mut writer: impl AsyncWrite + Unpin,
     mut outgoing: mpsc::Receiver<Outbound>,
+    tunnel: &Tunnel,
     stop: &CancellationToken,
 ) -> Result<()> {
     loop {
@@ -211,6 +228,7 @@ async fn write_frames(
             return Ok(());
         };
         send_encoded(&mut writer, &command.frame).await?;
+        tunnel.record_sent(command.data_bytes);
         let _ = command.written.send(());
     }
 }

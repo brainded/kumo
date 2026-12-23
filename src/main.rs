@@ -2,6 +2,8 @@
 
 mod config;
 mod http;
+mod http_io;
+mod metrics;
 mod protocol;
 mod server;
 mod session;
@@ -11,6 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use tracing_subscriber::{Layer, filter::filter_fn, prelude::*};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -31,13 +34,17 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "kumo=info".into()),
-        )
+    let format = tracing_subscriber::fmt::layer()
         .json()
         .with_writer(std::io::stderr)
+        .with_filter(filter_fn(|event| {
+            event.target() == "kumo" || event.target().starts_with("kumo::")
+        }));
+    let levels = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "kumo=info".into());
+    tracing_subscriber::registry()
+        .with(levels)
+        .with(format)
         .init();
     match command {
         Command::Serve { config } => server::serve(config::Config::load(&config)?).await,
