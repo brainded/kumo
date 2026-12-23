@@ -2,11 +2,15 @@ use std::{fs::File, io::BufReader, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rustls::{ServerConfig, pki_types::ServerName};
-use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
-use tokio_rustls::TlsAcceptor;
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, Token};
+use crate::{
+    config::{Config, Token, under_domain},
+    http,
+    session::{self, Publishers},
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,13 +48,19 @@ fn tls_config(config: &Config) -> Result<ServerConfig> {
 }
 
 pub async fn serve(config: Config) -> Result<()> {
-    let _token = Token::load(&config.token_file)?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config(&config)?));
+    let token = Arc::new(Token::load(&config.token_file)?);
+    let tls = tls_config(&config)?;
+    let mut publisher_tls = tls.clone();
+    publisher_tls.alpn_protocols = vec![kiri_share_proto::ALPN.to_vec()];
+    let publisher_tls = Arc::new(publisher_tls);
+    let http_tls = Arc::new(tls);
+    let publishers = Arc::new(Publishers::new(config.max_sessions));
     let listener = TcpListener::bind(config.listen)
         .await
         .context("bind TLS listener")?;
     let connections = Arc::new(Semaphore::new(config.max_connections));
     let stop = CancellationToken::new();
+    let config = Arc::new(config);
     let mut tasks = JoinSet::new();
     let shutdown = crate::shutdown_signal();
     tokio::pin!(shutdown);
@@ -79,15 +89,45 @@ pub async fn serve(config: Config) -> Result<()> {
                 let Ok(permit) = connections.clone().try_acquire_owned() else {
                     continue;
                 };
-                let acceptor = acceptor.clone();
+                let config = config.clone();
+                let token = token.clone();
                 let stop = stop.clone();
+                let publishers = publishers.clone();
+                let http_tls = http_tls.clone();
+                let publisher_tls = publisher_tls.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    tokio::select! {
-                        _ = stop.cancelled() => {}
-                        Ok(Ok(mut tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => {
-                            let _ = timeout(HANDSHAKE_TIMEOUT, tls.shutdown()).await;
+                    let _ = socket.set_nodelay(true);
+                    let handshake = async {
+                        let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket).await?;
+                        let client = hello.client_hello();
+                        let hostname = client.server_name().context("missing SNI")?.to_ascii_lowercase();
+                        let edge = hostname == config.edge_host;
+                        let publisher = edge && client.alpn().is_some_and(|mut ids| ids.any(|id| id == kiri_share_proto::ALPN));
+                        let http = client.alpn().is_some_and(|mut ids| ids.any(|id| id == b"http/1.1"));
+                        anyhow::ensure!(
+                            publisher || (edge && http)
+                                || (under_domain(&hostname, &config.share_domain)
+                                    && (http || client.alpn().is_none())),
+                            "unsupported TLS route"
+                        );
+                        let tls = hello.into_stream(if publisher { publisher_tls } else { http_tls }).await?;
+                        anyhow::Ok((tls, hostname, edge, publisher))
+                    };
+                    let accepted = tokio::select! {
+                        _ = stop.cancelled() => return,
+                        accepted = timeout(HANDSHAKE_TIMEOUT, handshake) => accepted,
+                    };
+                    let Ok(Ok((tls, hostname, edge, publisher))) = accepted else {
+                        tracing::debug!("TLS connection refused");
+                        return;
+                    };
+                    if publisher {
+                        if session::accept(tls, &config, &token, &publishers, &stop).await.is_err() {
+                            tracing::debug!("publisher connection failed");
                         }
+                    } else if http::serve(tls, &hostname, edge, config.public_port, &token, &stop).await.is_err() {
+                        tracing::debug!("HTTP connection failed");
                     }
                 });
             }

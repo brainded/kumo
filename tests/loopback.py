@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import secrets
 import select
+import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import time
@@ -110,8 +112,6 @@ class Fixture:
 
 
 def foundation(fixture):
-    import socket
-
     with fixture.server(KUMO_MAX_CONNECTIONS="16"):
         with socket.create_connection(("127.0.0.1", fixture.port), timeout=5) as raw:
             with fixture.tls_context("http/1.1").wrap_socket(raw, server_hostname=EDGE) as tls:
@@ -128,12 +128,143 @@ def foundation(fixture):
     print("Foundation: trusted TLS, invalid token rejection, and SIGTERM passed")
 
 
+def frame(kind, payload=b""):
+    return struct.pack("<IH", len(payload) + 2, kind) + payload
+
+
+def wire_string(value):
+    raw = value.encode()
+    return struct.pack("<I", len(raw)) + raw
+
+
+def hello(token, version=1):
+    return frame(1, struct.pack("<H", version) + b"".join(
+        wire_string(field) for field in (token, "test", "demo", "local", "loopback")
+    ))
+
+
+def receive(tls):
+    def exact(length):
+        data = bytearray()
+        while len(data) < length:
+            chunk = tls.recv(length - len(data))
+            if not chunk:
+                raise EOFError("publisher closed")
+            data.extend(chunk)
+        return data
+
+    length, kind = struct.unpack("<IH", exact(6))
+    return kind, bytes(exact(length - 2))
+
+
+def dial(fixture, hostname=EDGE, alpn="kiri-share/1"):
+    raw = socket.create_connection(("127.0.0.1", fixture.port), timeout=5)
+    context = fixture.tls_context(*([alpn] if alpn else []))
+    try:
+        return context.wrap_socket(raw, server_hostname=hostname)
+    except BaseException:
+        raw.close()
+        raise
+
+
+def protocol(fixture):
+    with fixture.server() as server:
+        for token, version, error in [
+            ("invalid", 1, b"authentication failed"),
+            (fixture.token, 2, b"unsupported protocol version"),
+        ]:
+            with dial(fixture) as tls:
+                tls.sendall(hello(token, version))
+                assert receive(tls) == (3, error)
+                assert not tls.recv(1)
+        with dial(fixture) as tls:
+            tls.sendall(struct.pack("<I", 65536))
+            try:
+                assert not tls.recv(1)
+            except ConnectionResetError:
+                pass
+        with dial(fixture) as tls:
+            assert tls.selected_alpn_protocol() == "kiri-share/1"
+            encoded = hello(fixture.token)
+            tls.sendall(encoded[:3])
+            tls.sendall(encoded[3:])
+            assert receive(tls)[0] == 2
+            nonce = struct.pack("<Q", 42)
+            tls.sendall(frame(9, nonce))
+            assert receive(tls) == (10, nonce)
+            server.terminate()
+            kind, payload = receive(tls)
+            assert kind == 12 and payload[:1] == b"\x01" and not tls.recv(1)
+    print("Simulated publisher: Refused, frame limit, fragmented Hello, Ping/Pong, and Goodbye passed")
+
+
+def kiri_environment(fixture):
+    env = {key: val for key, val in os.environ.items() if not key.startswith("KIRI_")}
+    env.update(
+        HOME=str(fixture.root),
+        KIRI_SHARE_SERVER=f"{EDGE}:{fixture.port}",
+        KIRI_SHARE_CONNECT=f"127.0.0.1:{fixture.port}",
+        KIRI_SHARE_CA=str(fixture.root / "ca.pem"),
+        KIRI_SHARE_CONFIG=str(fixture.root / "share.json"),
+        KIRI_SHARE_TOKEN=fixture.token,
+    )
+    return env
+
+
+@contextmanager
+def share(fixture, kiri, port, *flags):
+    env = kiri_environment(fixture)
+    with subprocess.Popen(
+        [kiri, "share", str(port), "--json", *flags], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while line := read_line(process.stdout, max(0, deadline - time.monotonic())):
+                event = json.loads(line)
+                if event["event"] == "live":
+                    yield event["url"]
+                    break
+                if event["event"] == "ended":
+                    raise AssertionError(f"share ended: {event.get('reason')}")
+            else:
+                raise AssertionError("Kiri exited without a live event")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+
+
+def stock_handshake(fixture, kiri):
+    with fixture.server():
+        version = subprocess.check_output([kiri, "--version"], text=True).splitlines()[0]
+        env = kiri_environment(fixture)
+        status = subprocess.check_output([kiri, "share", "status"], env=env, text=True, timeout=8)
+        assert "kumo" in status and "no limit" in status, status
+        result = subprocess.check_output([kiri, "share", "status", "--json"], env=env, timeout=8)
+        assert json.loads(result) == {"signed_in": True, "server": EDGE, "login": "kumo"}
+        with share(fixture, kiri, 3000, "--name", "demo", "--no-reserve") as url:
+            assert url.startswith("https://demo-") and url.endswith(f".{DOMAIN}"), url
+    print(f"Stock {version}: authenticated status and live share URL passed")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/kumo"))
+    parser.add_argument("--kiri", type=Path, help="also test the stock Kiri executable")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kumo-loopback-") as temp:
-        foundation(Fixture(Path(temp), args.binary.resolve()))
+        fixture = Fixture(Path(temp), args.binary.resolve())
+        foundation(fixture)
+        protocol(fixture)
+        if args.kiri:
+            stock_handshake(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":

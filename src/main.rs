@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod http;
+mod protocol;
 mod server;
+mod session;
 
 use std::path::PathBuf;
 

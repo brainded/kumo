@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-#[cfg(test)]
 use subtle::ConstantTimeEq;
 
 #[derive(Deserialize)]
@@ -61,7 +60,6 @@ pub fn dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-#[cfg(test)]
 pub fn under_domain(host: &str, domain: &str) -> bool {
     host.strip_suffix(domain)
         .and_then(|prefix| prefix.strip_suffix('.'))
@@ -151,7 +149,7 @@ impl Config {
     }
 }
 
-pub struct Token(#[cfg_attr(not(test), allow(dead_code))] [u8; 64]);
+pub struct Token([u8; 64]);
 
 impl Token {
     pub fn load(path: &Path) -> Result<Self> {
@@ -172,7 +170,6 @@ impl Token {
         Ok(Self(value.as_bytes().try_into()?))
     }
 
-    #[cfg(test)]
     pub fn matches(&self, value: &[u8]) -> bool {
         let Ok(value) = <&[u8; 64]>::try_from(value) else {
             return false;

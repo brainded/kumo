@@ -15,3 +15,5 @@ The source baseline is [Kiri 5a82d85](https://github.com/libracoder/kiri/tree/5a
 | Kiri treats a nonnumeric tunnel quota as unlimited. | The edge sends `null` for `limits.tunnels` and enforces configurable infrastructure limits independently. |
 
 Source review covers configuration, API requests and response rendering, reconnect handling, feature negotiation, the stream paths with and without local authentication, protocol framing, optional attestation, and FakeEdge. FakeEdge drives Kiri's internal session loop and cannot establish CLI compatibility by itself. The release test runs the installed, unmodified CLI and records its version separately from the source baseline.
+
+The stock macOS CLI `kiri 0.3.4` passed the authenticated text and JSON status commands and emitted a live share URL over loopback with the generated CA. The simulated publisher covered refusal, framing, ping/pong, and shutdown.

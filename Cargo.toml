@@ -20,3 +20,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+bytes = "1"
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+kiri-share-proto = { git = "https://github.com/libracoder/kiri.git", rev = "5a82d857bfa58e1fe6ce03f87342c3c5a1ceb9f6" }
+serde_json = "1"
