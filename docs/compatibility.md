@@ -19,3 +19,5 @@ Source review covers configuration, API requests and response rendering, reconne
 The stock macOS CLI `kiri 0.3.4` passed the authenticated text and JSON status commands and emitted a live share URL over loopback with the generated CA. The simulated publisher covered refusal, framing, ping/pong, and shutdown.
 
 The same CLI forwarded a loopback HTTPS request byte-for-byte for the response body, preserving the path, query and visitor Host. SNI/Host mismatch returned 400, an unknown share returned 404, and an unreachable application returned 502. A visitor that omitted ALPN could also reach the share.
+
+Five stock CLI sessions used the same token and preferred name against separate local services. Twenty concurrent requests returned the appropriate service markers. The configured sixth publisher was refused by closing its connection without a terminal protocol refusal. Stopping one live share removed only its route. All four remaining routes continued to serve concurrent visitors.

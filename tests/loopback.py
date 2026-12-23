@@ -2,7 +2,8 @@
 """Run Kumo's integration checks with an ephemeral CA and loopback sockets."""
 
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import http.client
 import http.server
 import json
@@ -318,6 +319,52 @@ def stock_http(fixture, kiri):
 
 
 
+def eventually(condition, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.025)
+    raise AssertionError("condition did not become true")
+
+
+def stock_concurrency(fixture, kiri):
+    with fixture.server(KUMO_MAX_SESSIONS="5"), ExitStack() as cleanup:
+        hosts = []
+        sessions = []
+        for index in range(5):
+            port = cleanup.enter_context(local_http(f"service-{index}"))
+            stack = cleanup.enter_context(ExitStack())
+            url = stack.enter_context(share(fixture, kiri, port, "--name", "same", "--no-reserve"))
+            hostname = urlsplit(url).hostname
+            assert hostname.startswith("same-")
+            hosts.append(hostname)
+            sessions.append(stack)
+        assert len(set(hosts)) == 5
+
+        def check(task):
+            index, visitor = task
+            hostname = hosts[index]
+            path = f"/visitor/{visitor}"
+            status, _, body = https(fixture, hostname, path)
+            assert (status, body) == (200, f"service-{index} {path} {hostname}".encode())
+
+        with ThreadPoolExecutor(max_workers=20) as visitors:
+            list(visitors.map(check, ((i, j) for i in range(5) for j in range(4))))
+        with dial(fixture) as tls:
+            tls.sendall(hello(fixture.token))
+            try:
+                assert not tls.recv(1), "capacity rejection must be retryable"
+            except ConnectionResetError:
+                pass
+        sessions[2].close()
+        eventually(lambda: https(fixture, hosts[2])[0] == 404)
+        with ThreadPoolExecutor(max_workers=16) as visitors:
+            list(visitors.map(check, ((i, j) for i in (0, 1, 3, 4) for j in range(4))))
+    print("Stock Kiri concurrency: five same-name shares, concurrent visitors, capacity and isolated cleanup passed")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/kumo"))
@@ -330,6 +377,7 @@ def main():
         if args.kiri:
             stock_handshake(fixture, args.kiri.resolve())
             stock_http(fixture, args.kiri.resolve())
+            stock_concurrency(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":
