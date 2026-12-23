@@ -1,6 +1,6 @@
 # Deploy Kumo on a VPS
 
-Use a Linux VPS with Docker Engine, the Docker Compose plugin, and an internet-facing TCP port. The first image build downloads the Rust toolchain image and locked dependencies. The running service uses the files you mount and runs as UID and GID 65532.
+Use a Linux VPS with Docker Engine, the Docker Compose plugin, and an internet-facing TCP port. The first image build downloads the Rust toolchain image and locked dependencies. The running service uses the files you mount and runs as UID and GID 65532. The [walkthrough](walkthrough.md) applies these steps to a specific server and DNS provider.
 
 ## DNS and firewall
 
@@ -96,4 +96,5 @@ Open the live HTTPS URL printed by Kiri. Start additional shares in separate pro
 | Live URL is unreachable | Verify wildcard DNS, the firewall and the wildcard SAN. The visitor must trust the same chain. |
 | Visitor gets 400, 404, 502 or 503 | A 400 indicates an invalid HTTP request or mismatched Host. A 404 indicates an inactive route. A 502 indicates a local service or tunnel failure. A 503 indicates exhausted stream capacity for the share or the server. |
 | Visitors are disconnected during TLS under load | Check whether a proxy hides visitor addresses. If so, raise `max_connections_per_ip`. |
+| A monitoring tool cannot connect to the edge | The edge requires the client to offer `http/1.1` through ALPN. |
 | A URL changes | A new `kiri share` process or a rotated token allocates a new URL. Reconnects keep the existing one unless another live session holds it. |

@@ -35,7 +35,7 @@ Each active stream has independent 256 KiB receive credit plus bounded HTTP and 
 
 ## Operational endpoints
 
-Send these HTTPS requests to the edge hostname. They are independent of paths with the same names on visitor shares.
+Send these HTTPS requests to the edge hostname. They are independent of paths with the same names on visitor shares. The client must offer `http/1.1` through ALPN, so check that your monitoring tool does.
 
 | Path | Authentication | Purpose |
 | --- | --- | --- |

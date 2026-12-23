@@ -4,7 +4,7 @@ Kumo is an independent, Apache-2.0 self-hosted server for Kiri Share. Publish lo
 
 ## Start Kumo
 
-Point the edge hostname and a dedicated wildcard share domain at your VPS. Provide a TLS certificate that covers both, and generate an operator token. The [VPS deployment guide](docs/deployment.md) walks through DNS, Let's Encrypt, secret permissions, Compose, and certificate renewal.
+Point the edge hostname and a dedicated wildcard share domain at your VPS. Provide a TLS certificate that covers both, and generate an operator token. The [VPS deployment guide](docs/deployment.md) walks through DNS, Let's Encrypt, secret permissions, Compose, and certificate renewal. For a complete example, follow the [Vultr and Namecheap walkthrough](docs/walkthrough.md).
 
 ```sh
 cp kumo.example.toml kumo.toml
@@ -38,4 +38,4 @@ Kumo supports HTTP/1.1, streaming uploads and downloads, chunked bodies, SSE, an
 
 A running `kiri share` keeps its URL when it reconnects, including after a Kumo restart with the same token. Starting a new share allocates a new URL. Kumo v0.1 targets one operator and one server. Exact or reserved names, custom visitor domains, multi-user accounts, HTTP/2, certificate automation, and distribution across multiple servers are outside this release.
 
-[VPS deployment](docs/deployment.md) · [Local development](docs/development.md) · [Security and operations](docs/security.md) · [Specification](SPEC.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
+[Walkthrough](docs/walkthrough.md) · [VPS deployment](docs/deployment.md) · [Local development](docs/development.md) · [Security and operations](docs/security.md) · [Specification](SPEC.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)

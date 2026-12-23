@@ -11,3 +11,4 @@
 - Release a visitor's stream when it disconnects, and fail interrupted responses instead of ending them cleanly.
 - Limit streams per share and connections per address, and reserve connections for publishers.
 - Provide a non-root Docker image, Compose configuration, generated-CA test suites, and deployment and operations guides.
+- Add a walkthrough for running Kumo on Vultr and sharing local containers.
