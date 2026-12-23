@@ -13,7 +13,7 @@ use kiri_share_proto::{INITIAL_WINDOW, MAX_CHUNK, Msg};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -66,7 +66,11 @@ impl Tunnel {
         ack.await.map_err(|_| disconnected())
     }
 
-    pub fn open(self: &Arc<Self>, remote: IpAddr) -> Result<DuplexStream, OpenError> {
+    pub fn open(
+        self: &Arc<Self>,
+        remote: IpAddr,
+        visitor_done: CancellationToken,
+    ) -> Result<DuplexStream, OpenError> {
         if self.stop.is_cancelled() {
             return Err(OpenError::Unavailable);
         }
@@ -87,7 +91,7 @@ impl Tunnel {
             _permit: permit,
         };
         let (http, pipe) = duplex(PIPE_CAPACITY);
-        tokio::spawn(registration.run(stream, pipe, remote));
+        tokio::spawn(registration.run(stream, pipe, remote, visitor_done));
         Ok(http)
     }
 
@@ -252,7 +256,13 @@ struct OpenStream {
 }
 
 impl OpenStream {
-    async fn run(self, stream: Arc<Stream>, pipe: DuplexStream, remote: IpAddr) {
+    async fn run(
+        self,
+        stream: Arc<Stream>,
+        pipe: DuplexStream,
+        remote: IpAddr,
+        visitor_done: CancellationToken,
+    ) {
         let (activity, watch) = watch::channel(Instant::now());
         let tunnel = &self.tunnel;
         let exchange = async {
@@ -273,6 +283,11 @@ impl OpenStream {
             _ = tunnel.stop.cancelled() => false,
             _ = stream.reset.cancelled() => false,
             _ = inactive(watch, tunnel.idle) => true,
+            _ = async {
+                visitor_done.cancelled().await;
+                // Let the pipe relay ordinary EOF before discarding a stalled peer.
+                sleep(Duration::from_millis(100)).await;
+            } => true,
             result = exchange => result.is_err(),
         };
         if needs_reset && !tunnel.stop.is_cancelled() && !stream.reset.is_cancelled() {

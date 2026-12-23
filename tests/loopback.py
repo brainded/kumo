@@ -2,6 +2,8 @@
 """Run Kumo's integration checks with an ephemeral CA and loopback sockets."""
 
 import argparse
+import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import http.client
@@ -365,6 +367,217 @@ def stock_concurrency(fixture, kiri):
 
 
 
+def half_close(fixture):
+    with fixture.server(), dial(fixture) as publisher:
+        publisher.sendall(hello(fixture.token))
+        kind, welcome = receive(publisher)
+        assert kind == 2
+        size = struct.unpack_from("<I", welcome)[0]
+        hostname = urlsplit(welcome[4:4 + size].decode()).hostname
+        with dial(fixture, hostname, "http/1.1") as visitor:
+            visitor.sendall(f"GET / HTTP/1.1\r\nHost: {hostname}\r\n\r\n".encode())
+            kind, opened = receive(publisher)
+            assert kind == 4
+            stream = opened[:4]
+            request = bytearray()
+            while b"\r\n\r\n" not in request:
+                kind, payload = receive(publisher)
+                assert kind == 5 and payload[:4] == stream
+                request.extend(payload[4:])
+            # An EOF-delimited response can only finish after publisher Close.
+            publisher.sendall(frame(5, stream + b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial")
+                              + frame(6, stream + struct.pack("<I", len(request))))
+            publisher.sendall(frame(5, stream + b"-suffix") + frame(7, stream))
+            response = http.client.HTTPResponse(visitor)
+            response.begin()
+            assert response.read() == b"partial-suffix"
+            credits = 0
+            closed = False
+            while not closed:
+                kind, payload = receive(publisher)
+                assert payload[:4] == stream
+                if kind == 6:
+                    credits += struct.unpack_from("<I", payload, 4)[0]
+                else:
+                    assert kind == 7, kind
+                    closed = True
+            assert credits >= len(b"partial")
+    print("Simulated publisher: response half-close drained queued bytes and closed the visitor stream")
+
+
+LARGE = bytes(range(256)) * 40960
+
+
+class CompatibilityApp(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    first_event = threading.Event()
+    release_event = threading.Event()
+    stalled = threading.Event()
+    auth_hits = 0
+
+    def write_body(self, body, status=200):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def upload(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            digest = hashlib.sha256()
+            while size := int(self.rfile.readline().split(b";", 1)[0], 16):
+                digest.update(self.rfile.read(size))
+                assert self.rfile.read(2) == b"\r\n"
+            assert self.rfile.readline() == b"\r\n"
+            data = digest.hexdigest()
+        else:
+            incoming = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            data = hashlib.sha256(incoming).hexdigest()
+        self.write_body(f"{self.command} {data}".encode())
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = upload
+
+    def do_HEAD(self):
+        self.write_body(b"metadata")
+
+    def do_GET(self):
+        if self.path == "/binary":
+            self.write_body(LARGE)
+        elif self.path == "/stalled":
+            self.stalled.set()
+            self.write_body(LARGE)
+        elif self.path == "/chunked":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for chunk in (b"hello", b"\x00\xff", b"world"):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+        elif self.path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            event = b"data: first\n\n"
+            self.wfile.write(f"{len(event):x}\r\n".encode() + event + b"\r\n")
+            self.wfile.flush()
+            self.first_event.set()
+            assert self.release_event.wait(5)
+            event = b"data: second\n\n"
+            self.wfile.write(f"{len(event):x}\r\n".encode() + event + b"\r\n0\r\n\r\n")
+        elif self.path == "/ws":
+            key = self.headers["Sec-WebSocket-Key"]
+            accepted = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+            ).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accepted)
+            self.end_headers()
+            header = self.rfile.read(2)
+            assert len(header) == 2 and header[0] == 0x81 and header[1] & 0x80
+            mask = self.rfile.read(4)
+            masked = self.rfile.read(header[1] & 0x7F)
+            payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(masked))
+            self.wfile.write(bytes([0x81, len(payload)]) + payload)
+            self.close_connection = True
+        elif self.path == "/protected":
+            self.__class__.auth_hits += 1
+            assert "Authorization" not in self.headers
+            self.write_body(b"authorized")
+        else:
+            self.write_body(b"fast")
+
+    def log_message(self, *_args):
+        pass
+
+
+def websocket(fixture, hostname, headers=()):
+    with dial(fixture, hostname, "http/1.1") as tls, tls.makefile("rb") as data:
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        request = (
+            f"GET /ws HTTP/1.1\r\nHost: {hostname}\r\n"
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+            f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+        )
+        for name, value in headers:
+            request += f"{name}: {value}\r\n"
+        tls.sendall(request.encode() + b"\r\n")
+        status = data.readline()
+        assert b" 101 " in status, status
+        while (line := data.readline()) != b"\r\n":
+            assert line, "upgrade response incomplete"
+        payload = b"hello websocket"
+        mask = secrets.token_bytes(4)
+        masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        tls.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+        assert data.read(2) == bytes([0x81, len(payload)])
+        assert data.read(len(payload)) == payload
+
+
+def stock_reliability(fixture, kiri):
+    app = CompatibilityApp
+    with fixture.server(), local_http("", app) as port, share(fixture, kiri, port) as url:
+        host = urlsplit(url).hostname
+        for method in ["POST", "PUT", "PATCH", "DELETE"]:
+            payload = LARGE if method == "POST" else b"sample"
+            digest = hashlib.sha256(payload).hexdigest()
+            status, _, body = https(fixture, host, method=method, body=payload,
+                                    headers=[("Content-Length", str(len(payload)))])
+            assert (status, body) == (200, f"{method} {digest}".encode())
+        status, headers, body = https(fixture, host, method="HEAD")
+        assert (status, headers["Content-Length"], body) == (200, "8", b"")
+        assert https(fixture, host, "/binary")[2] == LARGE
+        assert https(fixture, host, "/chunked")[2] == b"hello\x00\xffworld"
+        chunks = b"3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"
+        expected = f"POST {hashlib.sha256(b'onetwo').hexdigest()}".encode()
+        assert https(fixture, host, method="POST", body=chunks,
+                     headers=[("Transfer-Encoding", "chunked")])[2] == expected
+        with dial(fixture, host, "http/1.1") as tls:
+            tls.sendall(f"GET /events HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            response = http.client.HTTPResponse(tls)
+            response.begin()
+            assert response.getheader("Content-Type") == "text/event-stream"
+            first = b"data: first\n\n"
+            assert response.read(len(first)) == first
+            assert app.first_event.is_set()
+            app.release_event.set()
+            assert response.read() == b"data: second\n\n"
+        websocket(fixture, host)
+        with dial(fixture, host, "http/1.1") as slow:
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            slow.sendall(f"GET /stalled HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            assert app.stalled.wait(5)
+            assert https(fixture, host)[2] == b"fast"
+        assert https(fixture, host)[2] == b"fast"
+        with share(fixture, kiri, port, "--auth", "reader:loopback-pass") as private_url:
+            private = urlsplit(private_url).hostname
+            assert https(fixture, private, "/protected")[0] == 401
+            assert https(fixture, private, "/protected", headers=[("Authorization", "Basic eDp5")])[0] == 401
+            assert app.auth_hits == 0
+            auth = [("Authorization", "Basic " + base64.b64encode(b"reader:loopback-pass").decode())]
+            assert https(fixture, private, "/protected", headers=auth)[2] == b"authorized"
+            assert app.auth_hits == 1
+            websocket(fixture, private, auth)
+    print("Stock Kiri reliability: methods, 10 MiB transfers, chunking, SSE, WebSocket, slow visitors, and auth passed")
+
+    with fixture.server(KUMO_MAX_STREAMS="1"), local_http("", app) as port, share(fixture, kiri, port) as url:
+        host = urlsplit(url).hostname
+        app.stalled.clear()
+        with dial(fixture, host, "http/1.1") as slow:
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            slow.sendall(f"GET /stalled HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            assert app.stalled.wait(5)
+            assert https(fixture, host)[0] == 503
+        eventually(lambda: https(fixture, host)[2] == b"fast", seconds=3)
+    print("Stock Kiri cancellation: abrupt visitor disconnect released the only stream slot")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/kumo"))
@@ -374,10 +587,12 @@ def main():
         fixture = Fixture(Path(temp), args.binary.resolve())
         foundation(fixture)
         protocol(fixture)
+        half_close(fixture)
         if args.kiri:
             stock_handshake(fixture, args.kiri.resolve())
             stock_http(fixture, args.kiri.resolve())
             stock_concurrency(fixture, args.kiri.resolve())
+            stock_reliability(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":

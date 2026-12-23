@@ -1,18 +1,24 @@
-use std::{convert::Infallible, net::IpAddr, time::Duration};
+use std::{convert::Infallible, net::IpAddr, sync::Mutex, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
-    body::Incoming,
+    body::{Body as _, Incoming},
     client::conn::http1 as client,
-    header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue},
+    header::{
+        AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+        SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+    },
     server::conn::http1,
     service::service_fn,
+    upgrade::{self, OnUpgrade},
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
-use tokio::net::TcpStream;
+use sha1::{Digest, Sha1};
+use tokio::{io::copy_bidirectional, net::TcpStream};
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
@@ -35,21 +41,39 @@ pub async fn serve(
     tls: TlsStream<TcpStream>,
     context: RequestContext<'_>,
 ) -> Result<(), hyper::Error> {
-    let service = service_fn(|req| async move { Ok::<_, Infallible>(respond(req, context).await) });
+    let upgrade = Mutex::new(None);
+    let visitor_done = CancellationToken::new();
+    let _cancel_stream = visitor_done.clone().drop_guard();
+    let service = service_fn(|req| async {
+        Ok::<_, Infallible>(respond(req, context, &upgrade, &visitor_done).await)
+    });
     let connection = http1::Builder::new()
         .keep_alive(false)
         .half_close(true)
         .max_buf_size(32 * 1024)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
-        .serve_connection(TokioIo::new(tls), service);
+        .serve_connection(TokioIo::new(tls), service)
+        .with_upgrades();
     tokio::select! {
-        _ = context.stop.cancelled() => Ok(()),
-        result = connection => result,
+        _ = context.stop.cancelled() => return Ok(()),
+        result = connection => result?,
     }
+    if let Some(relay) = upgrade.into_inner().unwrap() {
+        tokio::select! {
+            _ = context.stop.cancelled() => {}
+            _ = relay.run() => {}
+        }
+    }
+    Ok(())
 }
 
-async fn respond(mut req: Request<Incoming>, context: RequestContext<'_>) -> Response<Body> {
+async fn respond(
+    mut req: Request<Incoming>,
+    context: RequestContext<'_>,
+    upgrade: &Mutex<Option<UpgradeRelay>>,
+    visitor_done: &CancellationToken,
+) -> Response<Body> {
     let mut hosts = req.headers().get_all(HOST).iter();
     let valid_host = hosts.next().is_some_and(|host| {
         let expected_port = format!("{}:{}", context.hostname, context.public_port);
@@ -72,18 +96,36 @@ async fn respond(mut req: Request<Incoming>, context: RequestContext<'_>) -> Res
     let Some(tunnel) = context.publishers.route(context.hostname) else {
         return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
     };
+    let mut websocket = None;
+    if req.headers().contains_key(UPGRADE) || connection_has_upgrade(req.headers()) {
+        let Some(accept) = websocket_accept(&req) else {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "invalid WebSocket upgrade"}),
+            );
+        };
+        websocket = Some((upgrade::on(&mut req), accept));
+    }
     if !strip_hop_headers(req.headers_mut()) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error": "invalid Connection header"}),
         );
     }
-    req.headers_mut()
-        .insert(CONNECTION, HeaderValue::from_static("close"));
+    let forwarded: Vec<_> = req
+        .headers()
+        .keys()
+        .filter(|name| name.as_str() == "forwarded" || name.as_str().starts_with("x-forwarded-"))
+        .cloned()
+        .collect();
+    for name in forwarded {
+        req.headers_mut().remove(name);
+    }
+    set_connection(req.headers_mut(), websocket.is_some());
     req.headers_mut().remove("expect");
     *req.version_mut() = Version::HTTP_11;
 
-    let pipe = match tunnel.open(context.remote) {
+    let pipe = match tunnel.open(context.remote, visitor_done.clone()) {
         Ok(pipe) => pipe,
         Err(OpenError::Capacity) => {
             return response(
@@ -103,21 +145,96 @@ async fn respond(mut req: Request<Incoming>, context: RequestContext<'_>) -> Res
         return bad_gateway();
     };
     tokio::spawn(async move {
-        let _ = connection.await;
+        let _ = connection.with_upgrades().await;
     });
-    match send.send_request(req).await {
-        Ok(res) if res.status() != StatusCode::SWITCHING_PROTOCOLS => {
-            let (mut parts, body) = res.into_parts();
-            if !strip_hop_headers(&mut parts.headers) {
-                return bad_gateway();
-            }
-            parts
-                .headers
-                .insert(CONNECTION, HeaderValue::from_static("close"));
-            Response::from_parts(parts, body.boxed_unsync())
+    let Ok(mut res) = send.send_request(req).await else {
+        return bad_gateway();
+    };
+    let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switching {
+        let Some((visitor, accept)) = websocket else {
+            return bad_gateway();
+        };
+        if !websocket_headers(res.headers())
+            || single_header(res.headers(), SEC_WEBSOCKET_ACCEPT)
+                .is_none_or(|value| value != accept.as_bytes())
+        {
+            return bad_gateway();
         }
-        _ => bad_gateway(),
+        let upstream = upgrade::on(&mut res);
+        *upgrade.lock().unwrap() = Some(UpgradeRelay { visitor, upstream });
     }
+    let (mut parts, body) = res.into_parts();
+    if !strip_hop_headers(&mut parts.headers) {
+        *upgrade.lock().unwrap() = None;
+        return bad_gateway();
+    }
+    set_connection(&mut parts.headers, switching);
+    Response::from_parts(parts, body.boxed_unsync())
+}
+
+struct UpgradeRelay {
+    visitor: OnUpgrade,
+    upstream: OnUpgrade,
+}
+
+impl UpgradeRelay {
+    async fn run(self) {
+        if let Ok((visitor, upstream)) = tokio::try_join!(self.visitor, self.upstream) {
+            let _ =
+                copy_bidirectional(&mut TokioIo::new(visitor), &mut TokioIo::new(upstream)).await;
+        }
+    }
+}
+
+fn set_connection(headers: &mut HeaderMap, switching: bool) {
+    if switching {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    } else {
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.as_bytes();
+    values.next().is_none().then_some(value)
+}
+
+fn connection_has_upgrade(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
+}
+
+fn websocket_headers(headers: &HeaderMap) -> bool {
+    connection_has_upgrade(headers)
+        && single_header(headers, UPGRADE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
+}
+
+fn websocket_accept(req: &Request<Incoming>) -> Option<String> {
+    if req.method() != Method::GET
+        || req.version() != Version::HTTP_11
+        || !req.body().is_end_stream()
+        || !websocket_headers(req.headers())
+        || single_header(req.headers(), SEC_WEBSOCKET_VERSION)? != b"13"
+    {
+        return None;
+    }
+    let key = single_header(req.headers(), SEC_WEBSOCKET_KEY)?;
+    if STANDARD.decode(key).ok()?.len() != 16 {
+        return None;
+    }
+    let mut sha = Sha1::new();
+    sha.update(key);
+    sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    Some(STANDARD.encode(sha.finalize()))
 }
 
 fn strip_hop_headers(headers: &mut HeaderMap) -> bool {
@@ -152,14 +269,6 @@ fn strip_hop_headers(headers: &mut HeaderMap) -> bool {
         "transfer-encoding",
         "upgrade",
     ] {
-        headers.remove(name);
-    }
-    let forwarded: Vec<_> = headers
-        .keys()
-        .filter(|name| name.as_str() == "forwarded" || name.as_str().starts_with("x-forwarded-"))
-        .cloned()
-        .collect();
-    for name in forwarded {
         headers.remove(name);
     }
     true
