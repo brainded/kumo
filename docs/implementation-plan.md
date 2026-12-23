@@ -9,7 +9,7 @@
 | 4 | Route at least five concurrent shares and isolate cleanup | Complete |
 | 5 | Automate HTTP methods, streaming, WebSocket, cancellations and local auth | Complete |
 | 6 | Verify timeouts, resource limits, rotation, health and metrics | Complete |
-| 7 | Verify Docker and Compose and document deployment | Pending |
+| 7 | Verify Docker and Compose and document deployment | Complete |
 | 8 | Run release gates and publish local release documentation | Pending |
 
 Work from the specification baseline on `feat/kumo-server`. Verify each gate and commit each completed phase. Exercise protocol rejection paths with a simulated publisher and check interoperability separately with the installed Kiri CLI. All test listeners bind to loopback.
