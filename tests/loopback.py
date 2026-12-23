@@ -32,8 +32,15 @@ def openssl(*args):
 
 
 def certificates(root):
+    # Python 3.13 and later reject chains without these extensions.
+    ca_config = root / "ca.cnf"
+    ca_config.write_text(
+        "[req]\ndistinguished_name = name\nx509_extensions = ca\n[name]\n[ca]\n"
+        "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n"
+    )
     openssl(
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", ca_config,
         "-subj", "/CN=Kumo Loopback CA", "-keyout", root / "ca.key",
         "-out", root / "ca.pem",
     )
@@ -43,7 +50,11 @@ def certificates(root):
         "-out", root / "server.csr",
     )
     extension = root / "san.ext"
-    extension.write_text(f"subjectAltName=DNS:{EDGE},DNS:*.{DOMAIN}\n")
+    extension.write_text(
+        f"subjectAltName = DNS:{EDGE},DNS:*.{DOMAIN}\nbasicConstraints = CA:FALSE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n"
+        "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n"
+    )
     openssl(
         "x509", "-req", "-days", "1", "-in", root / "server.csr",
         "-CA", root / "ca.pem", "-CAkey", root / "ca.key", "-CAcreateserial",
@@ -86,6 +97,7 @@ class Fixture:
 
     def tls_context(self, *alpn):
         context = ssl.create_default_context(cafile=str(self.root / "ca.pem"))
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
         if alpn:
             context.set_alpn_protocols(alpn)
         return context
