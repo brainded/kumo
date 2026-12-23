@@ -1,0 +1,15 @@
+listen = "0.0.0.0:443"
+edge_host = "edge.example.net"
+share_domain = "share.example.net"
+public_port = 443
+cert_file = "/run/tls/fullchain.pem"
+key_file = "/run/tls/key.pem"
+token_file = "/run/secrets/kumo_token"
+
+max_connections = 2048
+max_sessions = 128
+max_streams = 1024
+# Unset or zero derives these from the totals above.
+# max_connections_per_ip = 256
+# max_streams_per_share = 256
+stream_idle_secs = 300

@@ -1,0 +1,366 @@
+use std::{convert::Infallible, net::IpAddr, sync::Mutex, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode, Version,
+    body::{Body as _, Incoming},
+    client::conn::http1 as client,
+    header::{
+        AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+        SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+    },
+    server::conn::http1,
+    service::service_fn,
+    upgrade::{self, OnUpgrade},
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::json;
+use sha1::{Digest, Sha1};
+use tokio::{io::copy_bidirectional, net::TcpStream};
+use tokio_rustls::server::TlsStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::Token,
+    http_io::{self, MAX_HEAD},
+    session::Publishers,
+    tunnel::OpenError,
+};
+
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+
+#[derive(Clone, Copy)]
+pub struct RequestContext<'a> {
+    pub hostname: &'a str,
+    pub edge: bool,
+    pub public_port: u16,
+    pub remote: IpAddr,
+    pub token: &'a Token,
+    pub publishers: &'a Publishers,
+    pub stop: &'a CancellationToken,
+    pub active_connections: usize,
+    pub write_timeout: Duration,
+}
+
+pub async fn serve(tls: TlsStream<TcpStream>, context: RequestContext<'_>) -> anyhow::Result<()> {
+    let io = tokio::select! {
+        _ = context.stop.cancelled() => return Ok(()),
+        io = http_io::accept(tls, context.write_timeout) => io?,
+    };
+    let Some(io) = io else {
+        return Ok(());
+    };
+    let upgrade = Mutex::new(None);
+    let visitor_done = CancellationToken::new();
+    let _cancel_stream = visitor_done.clone().drop_guard();
+    let service = service_fn(|req| async {
+        Ok::<_, Infallible>(respond(req, context, &upgrade, &visitor_done).await)
+    });
+    let connection = http1::Builder::new()
+        .keep_alive(false)
+        // Reading EOF cancels the exchange, so a departed visitor frees its stream
+        // even while the application is silent.
+        .half_close(false)
+        .max_buf_size(MAX_HEAD)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades();
+    tokio::select! {
+        _ = context.stop.cancelled() => return Ok(()),
+        result = connection => result?,
+    }
+    if let Some(relay) = upgrade.into_inner().unwrap() {
+        tokio::select! {
+            _ = context.stop.cancelled() => {}
+            _ = relay.run() => {}
+        }
+    }
+    Ok(())
+}
+
+async fn respond(
+    mut req: Request<Incoming>,
+    context: RequestContext<'_>,
+    upgrade: &Mutex<Option<UpgradeRelay>>,
+    visitor_done: &CancellationToken,
+) -> Response<Body> {
+    let mut hosts = req.headers().get_all(HOST).iter();
+    let valid_host = hosts.next().is_some_and(|host| {
+        let expected_port = format!("{}:{}", context.hostname, context.public_port);
+        let host = host.as_bytes();
+        host.eq_ignore_ascii_case(context.hostname.as_bytes())
+            || host.eq_ignore_ascii_case(expected_port.as_bytes())
+    });
+    if !valid_host
+        || hosts.next().is_some()
+        || req.uri().authority().is_some()
+        || !req.uri().path().starts_with('/')
+        || req.method() == Method::CONNECT
+    {
+        return response(StatusCode::BAD_REQUEST, json!({"error": "invalid request"}));
+    }
+
+    if context.edge {
+        return account(&req, context);
+    }
+    let Some(tunnel) = context.publishers.route(context.hostname) else {
+        return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
+    };
+    let mut websocket = None;
+    if req.headers().contains_key(UPGRADE) || connection_has_upgrade(req.headers()) {
+        let Some(accept) = websocket_accept(&req) else {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "invalid WebSocket upgrade"}),
+            );
+        };
+        websocket = Some((upgrade::on(&mut req), accept));
+    }
+    if !strip_hop_headers(req.headers_mut()) {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid Connection header"}),
+        );
+    }
+    let forwarded: Vec<_> = req
+        .headers()
+        .keys()
+        .filter(|name| {
+            matches!(name.as_str(), "forwarded" | "x-real-ip")
+                || name.as_str().starts_with("x-forwarded-")
+        })
+        .cloned()
+        .collect();
+    for name in forwarded {
+        req.headers_mut().remove(name);
+    }
+    set_connection(req.headers_mut(), websocket.is_some());
+    req.headers_mut().remove("expect");
+    *req.version_mut() = Version::HTTP_11;
+
+    let pipe = match tunnel.open(context.remote, visitor_done.clone()) {
+        Ok(pipe) => pipe,
+        Err(OpenError::Capacity) => {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "visitor capacity exhausted"}),
+            );
+        }
+        Err(OpenError::Unavailable) => {
+            return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
+        }
+    };
+    let Ok((mut send, connection)) = client::Builder::new()
+        .max_buf_size(MAX_HEAD)
+        .handshake(TokioIo::new(pipe))
+        .await
+    else {
+        return bad_gateway();
+    };
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    let Ok(mut res) = send.send_request(req).await else {
+        return bad_gateway();
+    };
+    let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switching {
+        let Some((visitor, accept)) = websocket else {
+            return bad_gateway();
+        };
+        if !websocket_headers(res.headers())
+            || single_header(res.headers(), SEC_WEBSOCKET_ACCEPT)
+                .is_none_or(|value| value != accept.as_bytes())
+        {
+            return bad_gateway();
+        }
+        let upstream = upgrade::on(&mut res);
+        *upgrade.lock().unwrap() = Some(UpgradeRelay { visitor, upstream });
+    }
+    let (mut parts, body) = res.into_parts();
+    if !strip_hop_headers(&mut parts.headers) {
+        *upgrade.lock().unwrap() = None;
+        return bad_gateway();
+    }
+    set_connection(&mut parts.headers, switching);
+    Response::from_parts(parts, body.boxed_unsync())
+}
+
+struct UpgradeRelay {
+    visitor: OnUpgrade,
+    upstream: OnUpgrade,
+}
+
+impl UpgradeRelay {
+    async fn run(self) {
+        if let Ok((visitor, upstream)) = tokio::try_join!(self.visitor, self.upstream) {
+            let _ =
+                copy_bidirectional(&mut TokioIo::new(visitor), &mut TokioIo::new(upstream)).await;
+        }
+    }
+}
+
+fn set_connection(headers: &mut HeaderMap, switching: bool) {
+    if switching {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    } else {
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.as_bytes();
+    values.next().is_none().then_some(value)
+}
+
+fn connection_has_upgrade(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
+}
+
+fn websocket_headers(headers: &HeaderMap) -> bool {
+    connection_has_upgrade(headers)
+        && single_header(headers, UPGRADE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
+}
+
+fn websocket_accept(req: &Request<Incoming>) -> Option<String> {
+    if req.method() != Method::GET
+        || req.version() != Version::HTTP_11
+        || !req.body().is_end_stream()
+        || !websocket_headers(req.headers())
+        || single_header(req.headers(), SEC_WEBSOCKET_VERSION)? != b"13"
+    {
+        return None;
+    }
+    let key = single_header(req.headers(), SEC_WEBSOCKET_KEY)?;
+    if STANDARD.decode(key).ok()?.len() != 16 {
+        return None;
+    }
+    let mut sha = Sha1::new();
+    sha.update(key);
+    sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    Some(STANDARD.encode(sha.finalize()))
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) -> bool {
+    let mut named = Vec::new();
+    for value in headers.get_all(CONNECTION) {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for name in value.split(',').map(str::trim) {
+            let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+                return false;
+            };
+            if matches!(
+                name.as_str(),
+                "host" | "content-length" | "transfer-encoding" | "authorization"
+            ) {
+                return false;
+            }
+            named.push(name);
+        }
+    }
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    true
+}
+
+fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Body> {
+    let path = req.uri().path_and_query().map(|p| p.as_str());
+    if req.method() != Method::GET {
+        return response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+    }
+    match path {
+        Some("/healthz") => return response(StatusCode::OK, json!({"status": "ok"})),
+        Some("/readyz") if context.stop.is_cancelled() => {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "stopping"}),
+            );
+        }
+        Some("/readyz") => return response(StatusCode::OK, json!({"status": "ready"})),
+        Some("/v1/whoami" | "/metrics") => {}
+        _ => return response(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+    }
+    let accepted = single_header(req.headers(), AUTHORIZATION).is_some_and(|value| {
+        value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
+            && context.token.matches(&value[7..])
+    });
+    if !accepted {
+        return response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "authentication failed"}),
+        );
+    }
+    let publishers = context.publishers;
+    let used = publishers.usage.current();
+    if path == Some("/metrics") {
+        let metrics = format!(
+            "# TYPE kumo_active_connections gauge\nkumo_active_connections {}\n             # TYPE kumo_active_sessions gauge\nkumo_active_sessions {}\n             # TYPE kumo_active_streams gauge\nkumo_active_streams {}\n             # TYPE kumo_monthly_tunnel_bytes gauge\nkumo_monthly_tunnel_bytes {used}\n",
+            context.active_connections,
+            publishers.active_sessions(),
+            publishers.active_streams(),
+        );
+        return body_response(StatusCode::OK, "text/plain; version=0.0.4", metrics);
+    }
+    response(
+        StatusCode::OK,
+        json!({
+            "login": "kumo",
+            "trust": 0,
+            "limits": {"tunnels": null, "rate": 0, "warning": false},
+            "usage": {"used": used, "cap": u64::MAX}
+        }),
+    )
+}
+
+fn bad_gateway() -> Response<Body> {
+    response(
+        StatusCode::BAD_GATEWAY,
+        json!({"error": "upstream unavailable"}),
+    )
+}
+
+fn response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+    body_response(status, "application/json", value.to_string())
+}
+
+fn body_response(status: StatusCode, content_type: &'static str, value: String) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type)
+        .header(CONNECTION, "close")
+        .body(
+            Full::new(Bytes::from(value))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
+}

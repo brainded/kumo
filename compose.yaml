@@ -1,0 +1,39 @@
+services:
+  kumo:
+    build: .
+    image: "${KUMO_IMAGE:-kumo:local}"
+    environment:
+      KUMO_LISTEN: "0.0.0.0:8443"
+      KUMO_PUBLIC_PORT: "${KUMO_HTTPS_PORT:-443}"
+      RUST_LOG: "${RUST_LOG:-kumo=info}"
+    ports:
+      - target: 8443
+        published: "${KUMO_HTTPS_PORT:-443}"
+        host_ip: "${KUMO_BIND_ADDRESS:-0.0.0.0}"
+        protocol: tcp
+    restart: unless-stopped
+    stop_grace_period: 7s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: "${KUMO_CONFIG_PATH:-./kumo.toml}"
+        target: /etc/kumo/kumo.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${KUMO_TLS_DIR:-./tls}"
+        target: /run/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${KUMO_SECRETS_DIR:-./secrets}"
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false

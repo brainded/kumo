@@ -1,0 +1,436 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Result, ensure};
+use kiri_share_proto::{self as proto, Msg, Welcome};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, split},
+    net::TcpStream,
+    sync::{Semaphore, mpsc},
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
+};
+use tokio_rustls::server::TlsStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::{Config, Token},
+    metrics::Usage,
+    protocol::{FrameReader, invalid_frame, send, send_encoded},
+    server::IpSlot,
+    tunnel::{Outbound, Tunnel, WireStream},
+};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// An evicted or departing session may still be returning its permit.
+const CAPACITY_WAIT: Duration = Duration::from_secs(1);
+const HEARTBEAT: Duration = Duration::from_secs(30);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const NONCE_CHARS: usize = 6;
+const SUFFIX_CHARS: usize = 2 * NONCE_CHARS;
+
+struct Route {
+    owner: u64,
+    tunnel: Option<Arc<Tunnel>>,
+}
+
+pub struct Publishers {
+    names: Mutex<HashMap<String, Route>>,
+    next_owner: AtomicU64,
+    limit: Semaphore,
+    streams: Arc<Semaphore>,
+    pub usage: Arc<Usage>,
+    max_sessions: usize,
+    max_streams: usize,
+    share_streams: usize,
+}
+
+impl Publishers {
+    pub fn new(limit: usize, streams: usize, share_streams: usize) -> Self {
+        Self {
+            names: Mutex::new(HashMap::new()),
+            next_owner: AtomicU64::new(0),
+            limit: Semaphore::new(limit),
+            streams: Arc::new(Semaphore::new(streams)),
+            usage: Arc::new(Usage::default()),
+            max_sessions: limit,
+            max_streams: streams,
+            share_streams,
+        }
+    }
+
+    pub fn route(&self, hostname: &str) -> Option<Arc<Tunnel>> {
+        self.names.lock().unwrap().get(hostname)?.tunnel.clone()
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.max_sessions - self.limit.available_permits()
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.max_streams - self.streams.available_permits()
+    }
+
+    /// Reserve a hostname. A label Kumo issued earlier is returned to its
+    /// publisher unless another live session holds it.
+    async fn register(&self, name: &str, domain: &str, token: &Token) -> Result<Registration<'_>> {
+        let issued = issued_prefix(name, token);
+        if issued.is_some() {
+            let hostname = format!("{name}.{domain}");
+            if let Some(registration) = self.claim(&hostname, None) {
+                return Ok(registration);
+            }
+            if let Some(holder) = self.route(&hostname)
+                && !holder.responds().await
+            {
+                holder.stop.cancel();
+                if let Some(registration) = self.claim(&hostname, Some(&holder)) {
+                    return Ok(registration);
+                }
+            }
+        }
+        let prefix = issued.map_or_else(|| name_prefix(name), str::to_owned);
+        for _ in 0..16 {
+            let mut random = [0; 4];
+            getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("random source failed"))?;
+            let suffix = label_suffix(token, &prefix, &encode(random));
+            if let Some(registration) = self.claim(&format!("{prefix}-{suffix}.{domain}"), None) {
+                return Ok(registration);
+            }
+        }
+        anyhow::bail!("visitor hostname allocation failed")
+    }
+
+    /// Take a vacant hostname, or one still held by the `stale` tunnel.
+    fn claim(&self, hostname: &str, stale: Option<&Arc<Tunnel>>) -> Option<Registration<'_>> {
+        let mut names = self.names.lock().unwrap();
+        if let Some(route) = names.get(hostname) {
+            let holder = route.tunnel.as_ref()?;
+            if !stale.is_some_and(|stale| Arc::ptr_eq(stale, holder)) {
+                return None;
+            }
+        }
+        let owner = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        let route = Route {
+            owner,
+            tunnel: None,
+        };
+        names.insert(hostname.to_owned(), route);
+        Some(Registration {
+            publishers: self,
+            hostname: hostname.to_owned(),
+            owner,
+        })
+    }
+}
+
+struct Registration<'a> {
+    publishers: &'a Publishers,
+    hostname: String,
+    owner: u64,
+}
+
+impl Registration<'_> {
+    fn publish(&self, tunnel: Arc<Tunnel>) {
+        let mut names = self.publishers.names.lock().unwrap();
+        // Unpublished routes are never taken over.
+        names.get_mut(&self.hostname).unwrap().tunnel = Some(tunnel);
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut names = self.publishers.names.lock().unwrap();
+        if names
+            .get(&self.hostname)
+            .is_some_and(|route| route.owner == self.owner)
+        {
+            names.remove(&self.hostname);
+        }
+    }
+}
+
+/// Encode the low 30 bits as six base32 characters.
+fn encode(bytes: [u8; 4]) -> String {
+    let value = u32::from_le_bytes(bytes);
+    (0..NONCE_CHARS)
+        .map(|i| ALPHABET[((value >> (5 * i)) & 31) as usize] as char)
+        .collect()
+}
+
+/// A random nonce and its keyed tag. Both are unpredictable without the token,
+/// and the tag identifies issued labels without stored state.
+fn label_suffix(token: &Token, prefix: &str, nonce: &str) -> String {
+    let tag = token.sign_label(prefix, nonce);
+    format!("{nonce}{}", encode([tag[0], tag[1], tag[2], tag[3]]))
+}
+
+fn issued_prefix<'a>(name: &'a str, token: &Token) -> Option<&'a str> {
+    let (prefix, suffix) = name.rsplit_once('-')?;
+    if suffix.len() != SUFFIX_CHARS
+        || !suffix.bytes().all(|byte| ALPHABET.contains(&byte))
+        || prefix != name_prefix(prefix)
+    {
+        return None;
+    }
+    let expected = label_suffix(token, prefix, &suffix[..NONCE_CHARS]);
+    bool::from(expected.as_bytes().ct_eq(suffix.as_bytes())).then_some(prefix)
+}
+
+fn name_prefix(name: &str) -> String {
+    let mut prefix = String::with_capacity(40);
+    let mut separator = false;
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            if separator && !prefix.is_empty() && prefix.len() < 40 {
+                prefix.push('-');
+            }
+            if prefix.len() == 40 {
+                break;
+            }
+            prefix.push(byte.to_ascii_lowercase() as char);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    prefix.truncate(prefix.trim_end_matches('-').len());
+    if prefix.is_empty() {
+        "app".into()
+    } else {
+        prefix
+    }
+}
+
+pub async fn accept(
+    mut tls: TlsStream<TcpStream>,
+    config: &Config,
+    token: &Token,
+    publishers: &Publishers,
+    ip_slot: IpSlot,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let mut frames = FrameReader::default();
+    let msg = tokio::select! {
+        _ = stop.cancelled() => return Ok(()),
+        result = timeout(HELLO_TIMEOUT, frames.read(&mut tls)) => result??,
+    };
+    let Msg::Hello(hello) = msg else {
+        return Err(invalid_frame().into());
+    };
+    let refusal = if hello.protocol != proto::PROTOCOL {
+        Some("unsupported protocol version")
+    } else if !token.matches(hello.token.as_bytes()) {
+        Some("authentication failed")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        send(&mut tls, Msg::Refused(reason)).await?;
+        let _ = timeout(Duration::from_secs(1), tls.shutdown()).await;
+        tracing::debug!("publisher refused");
+        return Ok(());
+    }
+    // Publishers count against max_sessions from here on. Many can share an address.
+    drop(ip_slot);
+    // Reclaim a hostname first, since evicting its stale session frees a permit.
+    let registration = tokio::select! {
+        _ = stop.cancelled() => return Ok(()),
+        result = publishers.register(hello.name, &config.share_domain, token) => result?,
+    };
+    let Ok(Ok(_permit)) = timeout(CAPACITY_WAIT, publishers.limit.acquire()).await else {
+        return Ok(());
+    };
+
+    let mut url = format!("https://{}", registration.hostname);
+    if config.public_port != 443 {
+        url.push_str(&format!(":{}", config.public_port));
+    }
+    send(
+        &mut tls,
+        Msg::Welcome(Welcome {
+            url: &url,
+            rate: 0,
+            remaining: u64::MAX,
+            warning: false,
+            domains: "",
+            lanes: 0,
+            lane_key: "",
+            window: 0,
+        }),
+    )
+    .await?;
+    let (tunnel, outgoing) = Tunnel::new(
+        publishers.streams.clone(),
+        publishers.share_streams,
+        Duration::from_secs(config.stream_idle_secs),
+        publishers.usage.clone(),
+    );
+    let _cancel_streams = tunnel.stop.clone().drop_guard();
+    registration.publish(tunnel.clone());
+    tracing::info!("publisher connected");
+    let result = run(tls, frames, &tunnel, outgoing, stop).await;
+    tracing::info!("publisher disconnected");
+    result
+}
+
+async fn run(
+    tls: TlsStream<TcpStream>,
+    frames: FrameReader,
+    tunnel: &Tunnel,
+    outgoing: mpsc::Receiver<Outbound>,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let (reader, writer) = split(tls);
+    let heartbeat = Mutex::new(Heartbeat::new());
+    tokio::select! {
+        result = write_frames(writer, outgoing, tunnel, stop) => result,
+        result = read_frames(reader, frames, tunnel, &heartbeat) => result,
+        result = ping(tunnel, &heartbeat) => result,
+        // A reconnecting publisher took over this session's hostname.
+        _ = tunnel.stop.cancelled() => Ok(()),
+    }
+}
+
+async fn write_frames(
+    mut writer: impl AsyncWrite + Unpin,
+    mut outgoing: mpsc::Receiver<Outbound>,
+    tunnel: &Tunnel,
+    stop: &CancellationToken,
+) -> Result<()> {
+    loop {
+        let command = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                let _ = send(&mut writer, Msg::Goodbye { reconnect: true, reason: "edge restarting" }).await;
+                let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
+                return Ok(());
+            }
+            command = outgoing.recv() => command,
+        };
+        let Some(command) = command else {
+            return Ok(());
+        };
+        send_encoded(&mut writer, &command.frame).await?;
+        tunnel.record_sent(command.data_bytes);
+        let _ = command.written.send(());
+    }
+}
+
+async fn read_frames(
+    mut reader: impl AsyncRead + Unpin,
+    mut frames: FrameReader,
+    tunnel: &Tunnel,
+    heartbeat: &Mutex<Heartbeat>,
+) -> Result<()> {
+    loop {
+        match frames.read(&mut reader).await {
+            Ok(Msg::Ping(nonce)) => tunnel.send(Msg::Pong(nonce)).await?,
+            Ok(Msg::Pong(nonce)) => {
+                heartbeat.lock().unwrap().accept(nonce);
+                tunnel.pong_received();
+            }
+            Ok(Msg::Data { stream, data }) => tunnel.receive(WireStream::Data(stream, data))?,
+            Ok(Msg::Window { stream, credit }) => {
+                tunnel.receive(WireStream::Window(stream, credit))?
+            }
+            Ok(Msg::Close { stream }) => tunnel.receive(WireStream::Close(stream))?,
+            Ok(Msg::Reset { stream }) => tunnel.receive(WireStream::Reset(stream))?,
+            Ok(_) => return Err(invalid_frame().into()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+struct Heartbeat {
+    last_pong: Instant,
+    nonce: u64,
+    outstanding: VecDeque<u64>,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            last_pong: Instant::now(),
+            nonce: 0,
+            outstanding: VecDeque::new(),
+        }
+    }
+
+    fn next(&mut self) -> Result<u64> {
+        ensure!(
+            self.last_pong.elapsed() < HEARTBEAT_TIMEOUT,
+            "publisher heartbeat expired"
+        );
+        self.nonce += 1;
+        self.outstanding.push_back(self.nonce);
+        Ok(self.nonce)
+    }
+
+    fn accept(&mut self, nonce: u64) {
+        if let Some(pos) = self.outstanding.iter().position(|id| *id == nonce) {
+            self.outstanding.drain(..=pos);
+            self.last_pong = Instant::now();
+        }
+    }
+}
+
+async fn ping(tunnel: &Tunnel, heartbeat: &Mutex<Heartbeat>) -> Result<()> {
+    let mut tick = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let nonce = heartbeat.lock().unwrap().next()?;
+        tunnel.send(Msg::Ping(nonce)).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_hint_is_a_bounded_dns_prefix() {
+        assert_eq!(name_prefix(" - Foo::bar.42-"), "foo-bar-42");
+        assert_eq!(name_prefix("☁️"), "app");
+        assert_eq!(
+            name_prefix(&format!("{}--x", "a".repeat(39))),
+            "a".repeat(39)
+        );
+    }
+
+    #[tokio::test]
+    async fn issued_labels_are_reclaimed_only_with_a_valid_tag() {
+        let token = Token([b'a'; 64]);
+        let publishers = Publishers::new(4, 4, 4);
+        let register = |name: String| {
+            let (publishers, token) = (&publishers, &token);
+            async move { publishers.register(&name, "s.test", token).await.unwrap() }
+        };
+        let first = register("a-b".into()).await;
+        let hostname = first.hostname.clone();
+        let label = hostname.strip_suffix(".s.test").unwrap().to_owned();
+        assert_eq!(issued_prefix(&label, &token), Some("a-b"));
+        assert_eq!(issued_prefix(&label, &Token([b'b'; 64])), None);
+        assert_eq!(issued_prefix("web-abcdefghijkl", &token), None);
+
+        // An occupied label yields a sibling of the same length.
+        let second = register(label.clone()).await;
+        assert_ne!(second.hostname, hostname);
+        assert!(second.hostname.starts_with("a-b-"));
+        assert_eq!(second.hostname.len(), hostname.len());
+
+        drop(first);
+        assert_eq!(register(label).await.hostname, hostname);
+    }
+}
