@@ -21,4 +21,15 @@ The Compose smoke test launches its own loopback-bound service and removes the t
 python3 tests/compose-smoke.py --kiri "$(command -v kiri)"
 ```
 
-Use `--skip-build` to reuse the locally built smoke-test image.
+Use `--skip-build` to reuse the locally built smoke-test image. On a machine running Kiri's Docker engine, provide its socket with `--engine-socket` to also start a disposable HTTP container and share it by name.
+
+```sh
+python3 tests/compose-smoke.py --kiri "$(command -v kiri)" \
+  --engine-socket "$HOME/.kiri/run/docker.sock"
+```
+
+Run the release dependency checks with [cargo-deny](https://embarkstudios.github.io/cargo-deny/).
+
+```sh
+cargo deny --locked check advisories licenses sources
+```

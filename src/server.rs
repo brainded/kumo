@@ -1,7 +1,10 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use rustls::{ServerConfig, pki_types::ServerName};
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -25,12 +28,10 @@ fn tls_config(config: &Config) -> Result<ServerConfig> {
     let cert_pem = read_file(&config.cert_file, 2 * 1024 * 1024).context("read TLS chain")?;
     let key_pem =
         zeroize::Zeroizing::new(read_file(&config.key_file, 128 * 1024).context("read TLS key")?);
-    let certs = rustls_pemfile::certs(&mut cert_pem.as_slice())
-        .collect::<std::io::Result<Vec<_>>>()
+    let certs = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
         .context("parse TLS chain")?;
-    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-        .context("parse TLS key")?
-        .context("missing TLS private key")?;
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).context("parse TLS key")?;
     let leaf = certs.first().context("missing TLS certificate")?;
     let cert = webpki::EndEntityCert::try_from(leaf).context("parse TLS certificate")?;
     let name = ServerName::try_from(config.edge_host.clone()).context("invalid TLS DNS name")?;

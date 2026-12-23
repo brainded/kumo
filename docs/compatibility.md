@@ -27,3 +27,5 @@ Stock Kiri 0.3.4 passed GET, POST, PUT, PATCH, DELETE and HEAD, 10 MiB binary do
 A running stock Kiri session reconnected after Kumo restarted and served the application at a fresh URL. The former route returned 404. Simulated clients verified socket and header deadlines, invalid credit and stream Reset, route removal, and rejection of the old token after rotation.
 
 The Docker Compose test built Kumo on Linux with only the project build context, served as UID 65532 with read-only mounts and filesystem, and carried a request through stock Kiri on the published loopback port. The client and visitor both used the generated CA.
+
+The final Compose run also verified container-name resolution with stock Kiri 0.3.4. Kiri found a running BusyBox HTTP container through its engine socket and forwarded the published local port to the Kumo HTTPS URL.

@@ -1,6 +1,6 @@
 # Kumo v0.1 specification
 
-**Status** Draft for implementation · **Target** One operator, one public server, unmodified Kiri CLI
+**Status** Implemented for v0.1.0 · **Target** One operator, one public server, unmodified Kiri CLI
 
 ## Outcome
 
@@ -29,7 +29,7 @@ Point the edge host and wildcard `*.share.example.net` at the VPS. Supply a cert
 
 ### Client walkthrough
 
-These commands describe the intended integration once Kumo is deployed. Use a separate shell and config for Kumo. Supply the same private token through a secret manager or protected file. The guard prevents falling back to an existing cloud token.
+Use a separate shell and config for Kumo. Supply the same private token through a secret manager or protected file. The guard prevents falling back to an existing cloud token.
 
 ```sh
 export KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json"
@@ -58,7 +58,7 @@ Select by TLS SNI and ALPN before reading application data.
 | SNI | ALPN | Action |
 | --- | --- | --- |
 | Edge host | `kiri-share/1` | Accept a publisher handshake |
-| Edge host | `http/1.1` | Serve only the account API |
+| Edge host | `http/1.1` | Serve account and operational endpoints |
 | Single label under share domain | `http/1.1` or absent | Route to the live share |
 | Other combinations | Any | Reject |
 

@@ -219,10 +219,12 @@ def kiri_environment(fixture):
 
 
 @contextmanager
-def share_process(fixture, kiri, port, *flags):
+def share_process(fixture, kiri, target, *flags, engine_socket=None):
     env = kiri_environment(fixture)
+    if engine_socket is not None:
+        env["KIRI_SOCKET"] = str(engine_socket)
     with subprocess.Popen(
-        [kiri, "share", str(port), "--json", *flags], env=env,
+        [kiri, "share", str(target), "--json", *flags], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as process:
         try:
@@ -250,8 +252,8 @@ def next_url(process):
 
 
 @contextmanager
-def share(fixture, kiri, port, *flags):
-    with share_process(fixture, kiri, port, *flags) as process:
+def share(fixture, kiri, target, *flags, engine_socket=None):
+    with share_process(fixture, kiri, target, *flags, engine_socket=engine_socket) as process:
         yield next_url(process)
 
 

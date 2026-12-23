@@ -16,11 +16,31 @@ from loopback import DOMAIN, EDGE, Fixture, eventually, https, kiri_environment,
 REPO = Path(__file__).resolve().parents[1]
 
 
+def named_container(fixture, kiri, engine_socket, name):
+    subprocess.run([
+        "docker", "run", "-d", "--rm", "--name", name,
+        "-p", "127.0.0.1::8080", "busybox:1.37.0", "sh", "-c",
+        "mkdir -p /www && printf 'named-container\n' > /www/index.html && "
+        "exec httpd -f -p 8080 -h /www",
+    ], check=True, stdout=subprocess.DEVNULL)
+    try:
+        with share(fixture, kiri, name, engine_socket=engine_socket) as url:
+            parsed = urlsplit(url)
+            eventually(lambda: https(fixture, parsed.hostname, host=parsed.netloc)[2] == b"named-container\n")
+    finally:
+        subprocess.run(["docker", "stop", name], check=True, stdout=subprocess.DEVNULL)
+    print("Compose: stock Kiri shared a running container by name")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--kiri", type=Path)
+    parser.add_argument("--engine-socket", type=Path, help="also share a container by name via this engine socket")
     args = parser.parse_args()
+    if args.engine_socket and not args.kiri:
+        parser.error("--engine-socket requires --kiri")
     scratch = REPO / "target"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="compose-smoke-", dir=scratch) as temp:
@@ -96,6 +116,8 @@ def main():
                     assert parsed.port == fixture.port, url
                     status, _, body = https(fixture, parsed.hostname, host=parsed.netloc)
                     assert (status, body) == (200, f"container / {parsed.netloc}".encode())
+                if args.engine_socket:
+                    named_container(fixture, kiri, args.engine_socket.resolve(), project + "-app")
             print("Compose: loopback port, read-only mounts, UID 65532, readiness and authentication passed")
             if args.kiri:
                 print("Compose: stock Kiri served HTTPS through the container on the configured public port")

@@ -10,6 +10,14 @@
 | 5 | Automate HTTP methods, streaming, WebSocket, cancellations and local auth | Complete |
 | 6 | Verify timeouts, resource limits, rotation, health and metrics | Complete |
 | 7 | Verify Docker and Compose and document deployment | Complete |
-| 8 | Run release gates and publish local release documentation | Pending |
+| 8 | Run release gates and prepare release documentation | Complete |
 
-Work from the specification baseline on `feat/kumo-server`. Verify each gate and commit each completed phase. Exercise protocol rejection paths with a simulated publisher and check interoperability separately with the installed Kiri CLI. All test listeners bind to loopback.
+The implementation branch starts at specification commit `94b318f`. Verification stayed on loopback.
+
+| Check | Evidence |
+| --- | --- |
+| Native quality gates | Rust 1.96 formatting and Clippy passed. Five unit tests passed. A clean locked release build passed. |
+| Simulated protocol and HTTP | Verified rejection and cleanup, Hello and request deadlines, ping/pong, Goodbye, credit enforcement, half-close, token rotation, and metrics. |
+| Unmodified Kiri 0.3.4 | Verified live HTTPS, five independent shares, streaming, WebSocket, authentication, cancellation, and reconstruction of routes on reconnect. |
+| Docker Compose | Clean Linux build, loopback visitor traffic on a custom port, non-root UID, read-only mounts and filesystem, and a live URL for a local container shared by name. |
+| Dependency review | `cargo deny --locked check advisories licenses sources` passed after replacing the archived PEM wrapper with the maintained rustls API. |

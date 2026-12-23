@@ -219,24 +219,32 @@ impl Stream {
     ) -> io::Result<()> {
         let mut buffer = vec![0; MAX_CHUNK];
         loop {
-            let capacity = self.state.lock().unwrap().send_credit as usize;
-            if capacity == 0 {
-                self.credit.notified().await;
-                continue;
-            }
-            let allowed = capacity.min(buffer.len());
-            let n = pipe.read(&mut buffer[..allowed]).await?;
+            let n = pipe.read(&mut buffer).await?;
             if n == 0 {
                 return tunnel.send(Msg::Close { stream: self.id }).await;
             }
-            self.state.lock().unwrap().send_credit -= n as u32;
-            tunnel
-                .send(Msg::Data {
-                    stream: self.id,
-                    data: &buffer[..n],
-                })
-                .await?;
-            activity.send_replace(Instant::now());
+            let mut offset = 0;
+            while offset < n {
+                let allowed = {
+                    let mut state = self.state.lock().unwrap();
+                    let allowed = (state.send_credit as usize).min(n - offset);
+                    state.send_credit -= allowed as u32;
+                    allowed
+                };
+                if allowed == 0 {
+                    self.credit.notified().await;
+                    continue;
+                }
+                let end = offset + allowed;
+                tunnel
+                    .send(Msg::Data {
+                        stream: self.id,
+                        data: &buffer[offset..end],
+                    })
+                    .await?;
+                offset = end;
+                activity.send_replace(Instant::now());
+            }
         }
     }
 
@@ -349,4 +357,37 @@ async fn inactive(mut watch: watch::Receiver<Instant>, idle: Duration) {
 
 fn disconnected() -> io::Error {
     io::Error::from(io::ErrorKind::BrokenPipe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn outbound_eof_does_not_wait_for_data_credit() {
+        let (tunnel, mut outgoing) = Tunnel::new(
+            Arc::new(Semaphore::new(1)),
+            Duration::from_secs(1),
+            Arc::new(Usage::default()),
+        );
+        let stream = Stream::new(1);
+        stream.state.lock().unwrap().send_credit = 0;
+        let (mut endpoint, pipe) = duplex(PIPE_CAPACITY);
+        endpoint.shutdown().await.unwrap();
+        let (reader, _) = split(pipe);
+        let (activity, _) = watch::channel(Instant::now());
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(stream.send_to_kiri(&tunnel, reader, &activity), async {
+                let command = outgoing.recv().await.unwrap();
+                assert_eq!(
+                    kiri_share_proto::decode(&command.frame).unwrap(),
+                    Msg::Close { stream: 1 }
+                );
+                command.written.send(()).unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        result.0.unwrap();
+    }
 }
