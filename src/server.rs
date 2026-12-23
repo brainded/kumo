@@ -54,7 +54,7 @@ pub async fn serve(config: Config) -> Result<()> {
     publisher_tls.alpn_protocols = vec![kiri_share_proto::ALPN.to_vec()];
     let publisher_tls = Arc::new(publisher_tls);
     let http_tls = Arc::new(tls);
-    let publishers = Arc::new(Publishers::new(config.max_sessions));
+    let publishers = Arc::new(Publishers::new(config.max_sessions, config.max_streams));
     let listener = TcpListener::bind(config.listen)
         .await
         .context("bind TLS listener")?;
@@ -75,7 +75,7 @@ pub async fn serve(config: Config) -> Result<()> {
                 }
             }
             accepted = listener.accept() => {
-                let (socket, _) = match accepted {
+                let (socket, remote) = match accepted {
                     Ok(accepted) => accepted,
                     Err(err) => {
                         tracing::warn!(kind = ?err.kind(), "accept failed");
@@ -126,7 +126,7 @@ pub async fn serve(config: Config) -> Result<()> {
                         if session::accept(tls, &config, &token, &publishers, &stop).await.is_err() {
                             tracing::debug!("publisher connection failed");
                         }
-                    } else if http::serve(tls, &hostname, edge, config.public_port, &token, &stop).await.is_err() {
+                    } else if http::serve(tls, http::RequestContext { hostname: &hostname, edge, public_port: config.public_port, remote: remote.ip(), token: &token, publishers: &publishers, stop: &stop }).await.is_err() {
                         tracing::debug!("HTTP connection failed");
                     }
                 });

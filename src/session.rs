@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io,
     sync::{Arc, Mutex},
     time::Duration,
@@ -8,9 +8,9 @@ use std::{
 use anyhow::{Result, ensure};
 use kiri_share_proto::{self as proto, Msg, Welcome};
 use tokio::{
-    io::{AsyncWriteExt, split},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, split},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_rustls::server::TlsStream;
@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{Config, Token},
-    protocol::{FrameReader, invalid_frame, send},
+    protocol::{FrameReader, invalid_frame, send, send_encoded},
+    tunnel::{Outbound, Tunnel, WireStream},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,16 +27,22 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct Publishers {
-    names: Mutex<HashSet<String>>,
-    limit: Arc<Semaphore>,
+    names: Mutex<HashMap<String, Option<Arc<Tunnel>>>>,
+    limit: Semaphore,
+    streams: Arc<Semaphore>,
 }
 
 impl Publishers {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, streams: usize) -> Self {
         Self {
-            names: Mutex::new(HashSet::new()),
-            limit: Arc::new(Semaphore::new(limit)),
+            names: Mutex::new(HashMap::new()),
+            limit: Semaphore::new(limit),
+            streams: Arc::new(Semaphore::new(streams)),
         }
+    }
+
+    pub fn route(&self, hostname: &str) -> Option<Arc<Tunnel>> {
+        self.names.lock().unwrap().get(hostname).cloned().flatten()
     }
 
     fn register(&self, name: &str, domain: &str) -> Result<Registration<'_>> {
@@ -49,7 +56,10 @@ impl Publishers {
                 .map(|i| alphabet[((value >> (5 * i)) & 31) as usize] as char)
                 .collect();
             let hostname = format!("{prefix}-{suffix}.{domain}");
-            if self.names.lock().unwrap().insert(hostname.clone()) {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.names.lock().unwrap().entry(hostname.clone())
+            {
+                entry.insert(None);
                 return Ok(Registration {
                     publishers: self,
                     hostname,
@@ -63,6 +73,13 @@ impl Publishers {
 struct Registration<'a> {
     publishers: &'a Publishers,
     hostname: String,
+}
+
+impl Registration<'_> {
+    fn publish(&self, tunnel: Arc<Tunnel>) {
+        let mut names = self.publishers.names.lock().unwrap();
+        *names.get_mut(&self.hostname).unwrap() = Some(tunnel);
+    }
 }
 
 impl Drop for Registration<'_> {
@@ -147,52 +164,120 @@ pub async fn accept(
         }),
     )
     .await?;
+    let (tunnel, outgoing) = Tunnel::new(
+        publishers.streams.clone(),
+        Duration::from_secs(config.stream_idle_secs),
+    );
+    let _cancel_streams = tunnel.stop.clone().drop_guard();
+    registration.publish(tunnel.clone());
     tracing::info!("publisher connected");
-    let result = run(tls, frames, stop).await;
+    let result = run(tls, frames, &tunnel, outgoing, stop).await;
     tracing::info!("publisher disconnected");
     result
 }
 
 async fn run(
     tls: TlsStream<TcpStream>,
-    mut frames: FrameReader,
+    frames: FrameReader,
+    tunnel: &Tunnel,
+    outgoing: mpsc::Receiver<Outbound>,
     stop: &CancellationToken,
 ) -> Result<()> {
-    let (mut reader, mut writer) = split(tls);
-    let start = Instant::now();
-    let mut tick = interval_at(start + HEARTBEAT, HEARTBEAT);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut last_pong = start;
-    let mut nonce = 0_u64;
-    let mut outstanding = VecDeque::new();
+    let (reader, writer) = split(tls);
+    let heartbeat = Mutex::new(Heartbeat::new());
+    tokio::select! {
+        result = write_frames(writer, outgoing, stop) => result,
+        result = read_frames(reader, frames, tunnel, &heartbeat) => result,
+        result = ping(tunnel, &heartbeat) => result,
+    }
+}
+
+async fn write_frames(
+    mut writer: impl AsyncWrite + Unpin,
+    mut outgoing: mpsc::Receiver<Outbound>,
+    stop: &CancellationToken,
+) -> Result<()> {
     loop {
-        tokio::select! {
+        let command = tokio::select! {
+            biased;
             _ = stop.cancelled() => {
                 let _ = send(&mut writer, Msg::Goodbye { reconnect: true, reason: "edge restarting" }).await;
                 let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
                 return Ok(());
             }
-            _ = tick.tick() => {
-                ensure!(last_pong.elapsed() < HEARTBEAT_TIMEOUT, "publisher heartbeat expired");
-                nonce += 1;
-                outstanding.push_back(nonce);
-                send(&mut writer, Msg::Ping(nonce)).await?;
+            command = outgoing.recv() => command,
+        };
+        let Some(command) = command else {
+            return Ok(());
+        };
+        send_encoded(&mut writer, &command.frame).await?;
+        let _ = command.written.send(());
+    }
+}
+
+async fn read_frames(
+    mut reader: impl AsyncRead + Unpin,
+    mut frames: FrameReader,
+    tunnel: &Tunnel,
+    heartbeat: &Mutex<Heartbeat>,
+) -> Result<()> {
+    loop {
+        match frames.read(&mut reader).await {
+            Ok(Msg::Ping(nonce)) => tunnel.send(Msg::Pong(nonce)).await?,
+            Ok(Msg::Pong(nonce)) => heartbeat.lock().unwrap().accept(nonce),
+            Ok(Msg::Data { stream, data }) => tunnel.receive(WireStream::Data(stream, data))?,
+            Ok(Msg::Window { stream, credit }) => {
+                tunnel.receive(WireStream::Window(stream, credit))?
             }
-            result = frames.read(&mut reader) => {
-                match result {
-                    Ok(Msg::Ping(nonce)) => send(&mut writer, Msg::Pong(nonce)).await?,
-                    Ok(Msg::Pong(nonce)) => {
-                        if let Some(pos) = outstanding.iter().position(|id| *id == nonce) {
-                            outstanding.drain(..=pos);
-                            last_pong = Instant::now();
-                        }
-                    }
-                    Ok(_) => return Err(invalid_frame().into()),
-                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                    Err(err) => return Err(err.into()),
-                }
-                        }
+            Ok(Msg::Close { stream }) => tunnel.receive(WireStream::Close(stream))?,
+            Ok(Msg::Reset { stream }) => tunnel.receive(WireStream::Reset(stream))?,
+            Ok(_) => return Err(invalid_frame().into()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err.into()),
         }
+    }
+}
+
+struct Heartbeat {
+    last_pong: Instant,
+    nonce: u64,
+    outstanding: VecDeque<u64>,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            last_pong: Instant::now(),
+            nonce: 0,
+            outstanding: VecDeque::new(),
+        }
+    }
+
+    fn next(&mut self) -> Result<u64> {
+        ensure!(
+            self.last_pong.elapsed() < HEARTBEAT_TIMEOUT,
+            "publisher heartbeat expired"
+        );
+        self.nonce += 1;
+        self.outstanding.push_back(self.nonce);
+        Ok(self.nonce)
+    }
+
+    fn accept(&mut self, nonce: u64) {
+        if let Some(pos) = self.outstanding.iter().position(|id| *id == nonce) {
+            self.outstanding.drain(..=pos);
+            self.last_pong = Instant::now();
+        }
+    }
+}
+
+async fn ping(tunnel: &Tunnel, heartbeat: &Mutex<Heartbeat>) -> Result<()> {
+    let mut tick = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let nonce = heartbeat.lock().unwrap().next()?;
+        tunnel.send(Msg::Ping(nonce)).await?;
     }
 }
 

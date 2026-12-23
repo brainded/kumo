@@ -3,6 +3,8 @@
 
 import argparse
 from contextlib import contextmanager
+import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,9 @@ import ssl
 import struct
 import subprocess
 import tempfile
+import threading
 import time
+from urllib.parse import urlsplit
 
 EDGE = "edge.kumo.test"
 DOMAIN = "share.kumo.test"
@@ -254,6 +258,66 @@ def stock_handshake(fixture, kiri):
 
 
 
+@contextmanager
+def local_http(marker, handler_class=None):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            body = f"{marker} {self.path} {self.headers['Host']}".encode()
+            assert "X-Forwarded-For" not in self.headers
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_class or Handler) as service:
+        runner = threading.Thread(target=service.serve_forever, kwargs={"poll_interval": 0.01})
+        runner.start()
+        try:
+            yield service.server_port
+        finally:
+            service.shutdown()
+            runner.join(timeout=5)
+
+
+def https(fixture, hostname, path="/", host=None, headers=(), method="GET", body=b"",
+          alpn="http/1.1"):
+    fields = [("Host", host or hostname), ("Connection", "close"), *headers]
+    return raw_http(fixture, hostname, method, path, fields, body, alpn)
+
+
+def raw_http(fixture, hostname, method, path, headers, body=b"", alpn="http/1.1"):
+    with dial(fixture, hostname, alpn) as tls:
+        head = f"{method} {path} HTTP/1.1\r\n" + "".join(
+            f"{name}: {value}\r\n" for name, value in headers
+        )
+        tls.sendall(head.encode() + b"\r\n" + body)
+        response = http.client.HTTPResponse(tls, method=method)
+        response.begin()
+        return response.status, response.headers, response.read()
+
+
+def stock_http(fixture, kiri):
+    with fixture.server(), local_http("local-marker") as port, share(fixture, kiri, port) as url:
+        hostname = urlsplit(url).hostname
+        path = "/demo?q=expected"
+        status, _, body = https(fixture, hostname, path, headers=[("X-Forwarded-For", "192.0.2.1")])
+        assert (status, body) == (200, f"local-marker {path} {hostname}".encode())
+        assert https(fixture, hostname, "/v1/whoami", alpn=None)[0] == 200
+        assert https(fixture, hostname, host=EDGE)[0] == 400
+        assert https(fixture, f"unknown.{DOMAIN}")[0] == 404
+        with socket.socket() as slot:
+            slot.bind(("127.0.0.1", 0))
+            with share(fixture, kiri, slot.getsockname()[1]) as broken:
+                assert https(fixture, urlsplit(broken).hostname)[0] == 502
+    print("Stock Kiri HTTP: exact upstream response, SNI/Host isolation, 404, and 502 passed")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/kumo"))
@@ -265,6 +329,7 @@ def main():
         protocol(fixture)
         if args.kiri:
             stock_handshake(fixture, args.kiri.resolve())
+            stock_http(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":

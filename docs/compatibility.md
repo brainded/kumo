@@ -17,3 +17,5 @@ The source baseline is [Kiri 5a82d85](https://github.com/libracoder/kiri/tree/5a
 Source review covers configuration, API requests and response rendering, reconnect handling, feature negotiation, the stream paths with and without local authentication, protocol framing, optional attestation, and FakeEdge. FakeEdge drives Kiri's internal session loop and cannot establish CLI compatibility by itself. The release test runs the installed, unmodified CLI and records its version separately from the source baseline.
 
 The stock macOS CLI `kiri 0.3.4` passed the authenticated text and JSON status commands and emitted a live share URL over loopback with the generated CA. The simulated publisher covered refusal, framing, ping/pong, and shutdown.
+
+The same CLI forwarded a loopback HTTPS request byte-for-byte for the response body, preserving the path, query and visitor Host. SNI/Host mismatch returned 400, an unknown share returned 404, and an unreachable application returned 502. A visitor that omitted ALPN could also reach the share.

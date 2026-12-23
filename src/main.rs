@@ -5,6 +5,7 @@ mod http;
 mod protocol;
 mod server;
 mod session;
+mod tunnel;
 
 use std::path::PathBuf;
 

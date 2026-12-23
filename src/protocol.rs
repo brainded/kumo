@@ -54,8 +54,12 @@ impl FrameReader {
 pub async fn send(output: &mut (impl AsyncWrite + Unpin), msg: Msg<'_>) -> io::Result<()> {
     let mut frame = Vec::new();
     msg.encode(&mut frame);
+    send_encoded(output, &frame).await
+}
+
+pub async fn send_encoded(output: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> io::Result<()> {
     timeout(WRITE_TIMEOUT, async {
-        output.write_all(&frame).await?;
+        output.write_all(frame).await?;
         output.flush().await
     })
     .await?

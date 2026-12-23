@@ -1,0 +1,310 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use kiri_share_proto::{INITIAL_WINDOW, MAX_CHUNK, Msg};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf, duplex, split},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::{Instant, sleep_until},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::protocol::invalid_frame;
+
+const PIPE_CAPACITY: usize = MAX_CHUNK;
+const OUTGOING_CAPACITY: usize = 64;
+
+pub struct Outbound {
+    pub frame: Vec<u8>,
+    pub written: oneshot::Sender<()>,
+}
+
+pub struct Tunnel {
+    streams: Mutex<HashMap<u32, Arc<Stream>>>,
+    next_id: AtomicU32,
+    outgoing: mpsc::Sender<Outbound>,
+    capacity: Arc<Semaphore>,
+    idle: Duration,
+    pub stop: CancellationToken,
+}
+
+pub enum OpenError {
+    Capacity,
+    Unavailable,
+}
+
+impl Tunnel {
+    pub fn new(capacity: Arc<Semaphore>, idle: Duration) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
+        let (outgoing, writer) = mpsc::channel(OUTGOING_CAPACITY);
+        let tunnel = Arc::new(Self {
+            streams: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+            outgoing,
+            capacity,
+            idle,
+            stop: CancellationToken::new(),
+        });
+        (tunnel, writer)
+    }
+
+    pub async fn send(&self, msg: Msg<'_>) -> io::Result<()> {
+        let mut frame = Vec::new();
+        msg.encode(&mut frame);
+        let (written, ack) = oneshot::channel();
+        self.outgoing
+            .send(Outbound { frame, written })
+            .await
+            .map_err(|_| disconnected())?;
+        ack.await.map_err(|_| disconnected())
+    }
+
+    pub fn open(self: &Arc<Self>, remote: IpAddr) -> Result<DuplexStream, OpenError> {
+        if self.stop.is_cancelled() {
+            return Err(OpenError::Unavailable);
+        }
+        let permit = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| OpenError::Capacity)?;
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| OpenError::Capacity)?;
+        let stream = Arc::new(Stream::new(id));
+        self.streams.lock().unwrap().insert(id, stream.clone());
+        let registration = OpenStream {
+            tunnel: self.clone(),
+            id,
+            _permit: permit,
+        };
+        let (http, pipe) = duplex(PIPE_CAPACITY);
+        tokio::spawn(registration.run(stream, pipe, remote));
+        Ok(http)
+    }
+
+    pub fn receive(&self, msg: WireStream<'_>) -> io::Result<()> {
+        let id = msg.id();
+        if id == 0 || id >= self.next_id.load(Ordering::Relaxed) {
+            return Err(invalid_frame());
+        }
+        let stream = self.streams.lock().unwrap().get(&id).cloned();
+        let Some(stream) = stream else {
+            // Data sent before the peer saw a Reset can still be in flight.
+            return Ok(());
+        };
+        match msg {
+            WireStream::Data(_, data) => {
+                let mut state = stream.state.lock().unwrap();
+                if data.is_empty()
+                    || data.len() > MAX_CHUNK
+                    || state.remote_closed
+                    || data.len() > state.receive_credit as usize
+                {
+                    return Err(invalid_frame());
+                }
+                state.receive_credit -= data.len() as u32;
+                state.incoming.extend(data);
+                stream.incoming.notify_one();
+            }
+            WireStream::Window(_, credit) => {
+                let mut state = stream.state.lock().unwrap();
+                state.send_credit = state
+                    .send_credit
+                    .checked_add(credit)
+                    .filter(|value| *value <= INITIAL_WINDOW)
+                    .ok_or_else(invalid_frame)?;
+                stream.credit.notify_one();
+            }
+            WireStream::Close(_) => {
+                stream.state.lock().unwrap().remote_closed = true;
+                stream.incoming.notify_one();
+            }
+            WireStream::Reset(_) => stream.reset.cancel(),
+        }
+        Ok(())
+    }
+}
+
+pub enum WireStream<'a> {
+    Data(u32, &'a [u8]),
+    Window(u32, u32),
+    Close(u32),
+    Reset(u32),
+}
+
+impl WireStream<'_> {
+    fn id(&self) -> u32 {
+        match *self {
+            Self::Data(id, _) | Self::Window(id, _) | Self::Close(id) | Self::Reset(id) => id,
+        }
+    }
+}
+
+struct Flow {
+    incoming: VecDeque<u8>,
+    receive_credit: u32,
+    send_credit: u32,
+    remote_closed: bool,
+}
+
+struct Stream {
+    id: u32,
+    state: Mutex<Flow>,
+    incoming: Notify,
+    credit: Notify,
+    reset: CancellationToken,
+}
+
+impl Stream {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            state: Mutex::new(Flow {
+                incoming: VecDeque::new(),
+                receive_credit: INITIAL_WINDOW,
+                send_credit: INITIAL_WINDOW,
+                remote_closed: false,
+            }),
+            incoming: Notify::new(),
+            credit: Notify::new(),
+            reset: CancellationToken::new(),
+        }
+    }
+
+    async fn send_to_kiri(
+        &self,
+        tunnel: &Tunnel,
+        mut pipe: ReadHalf<DuplexStream>,
+        activity: &watch::Sender<Instant>,
+    ) -> io::Result<()> {
+        let mut buffer = vec![0; MAX_CHUNK];
+        loop {
+            let capacity = self.state.lock().unwrap().send_credit as usize;
+            if capacity == 0 {
+                self.credit.notified().await;
+                continue;
+            }
+            let allowed = capacity.min(buffer.len());
+            let n = pipe.read(&mut buffer[..allowed]).await?;
+            if n == 0 {
+                return tunnel.send(Msg::Close { stream: self.id }).await;
+            }
+            self.state.lock().unwrap().send_credit -= n as u32;
+            tunnel
+                .send(Msg::Data {
+                    stream: self.id,
+                    data: &buffer[..n],
+                })
+                .await?;
+            activity.send_replace(Instant::now());
+        }
+    }
+
+    async fn send_to_http(
+        &self,
+        tunnel: &Tunnel,
+        mut pipe: WriteHalf<DuplexStream>,
+        activity: &watch::Sender<Instant>,
+    ) -> io::Result<()> {
+        let mut buffer = Vec::with_capacity(MAX_CHUNK);
+        loop {
+            let closed = {
+                let mut state = self.state.lock().unwrap();
+                let n = state.incoming.len().min(MAX_CHUNK);
+                buffer.extend(state.incoming.drain(..n));
+                state.remote_closed
+            };
+            if buffer.is_empty() {
+                if closed {
+                    return pipe.shutdown().await;
+                }
+                self.incoming.notified().await;
+                continue;
+            }
+            pipe.write_all(&buffer).await?;
+            let credit = buffer.len() as u32;
+            self.state.lock().unwrap().receive_credit += credit;
+            tunnel
+                .send(Msg::Window {
+                    stream: self.id,
+                    credit,
+                })
+                .await?;
+            activity.send_replace(Instant::now());
+            buffer.clear();
+        }
+    }
+}
+
+struct OpenStream {
+    tunnel: Arc<Tunnel>,
+    id: u32,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl OpenStream {
+    async fn run(self, stream: Arc<Stream>, pipe: DuplexStream, remote: IpAddr) {
+        let (activity, watch) = watch::channel(Instant::now());
+        let tunnel = &self.tunnel;
+        let exchange = async {
+            tunnel
+                .send(Msg::Open {
+                    stream: self.id,
+                    remote: &remote.to_string(),
+                })
+                .await?;
+            let (reader, writer) = split(pipe);
+            tokio::try_join!(
+                stream.send_to_kiri(tunnel, reader, &activity),
+                stream.send_to_http(tunnel, writer, &activity)
+            )?;
+            Ok::<_, io::Error>(())
+        };
+        let needs_reset = tokio::select! {
+            _ = tunnel.stop.cancelled() => false,
+            _ = stream.reset.cancelled() => false,
+            _ = inactive(watch, tunnel.idle) => true,
+            result = exchange => result.is_err(),
+        };
+        if needs_reset && !tunnel.stop.is_cancelled() && !stream.reset.is_cancelled() {
+            let _ = tunnel.send(Msg::Reset { stream: self.id }).await;
+        }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.tunnel.streams.lock().unwrap().remove(&self.id);
+    }
+}
+
+async fn inactive(mut watch: watch::Receiver<Instant>, idle: Duration) {
+    loop {
+        let deadline = *watch.borrow_and_update() + idle;
+        tokio::select! {
+            _ = sleep_until(deadline) => {
+                if Instant::now().duration_since(*watch.borrow()) >= idle {
+                    return;
+                }
+            }
+            result = watch.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn disconnected() -> io::Error {
+    io::Error::from(io::ErrorKind::BrokenPipe)
+}
