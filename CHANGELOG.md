@@ -15,3 +15,4 @@
 - Show browsers a notice before a share without a passcode, and a page when a share is offline. Clients can skip the notice with the `kumo-skip-warning` header.
 - Add an optional `abuse_contact` setting for "Report abuse" links.
 - Add a walkthrough for running Kumo on Vultr and sharing local containers.
+- Document using Kumo from the Kiri app and every terminal, and updating with a way back.

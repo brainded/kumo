@@ -50,6 +50,14 @@ When it is running, note the IPv4 address and log in:
 ssh -i ~/.ssh/kumo_vultr root@203.0.113.10
 ```
 
+The first login shows the server's fingerprint and asks whether to trust it. To check it, open the instance's console in Vultr, log in there, and compare:
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+SSH then remembers the server in `~/.ssh/known_hosts`. Save the fingerprint with your other server notes too, so you can recognise the server from another computer or if that file is lost. Reinstalling the server changes it.
+
 ## 3. Add the DNS records
 
 In Namecheap, open **Domain List → Manage → Advanced DNS** and add two records. The Host column takes only the part before your domain.
@@ -174,7 +182,45 @@ export KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")"
 kiri share status
 ```
 
-These settings last until you close that terminal. Other terminals and the Kiri app keep using Kiri Cloud. The separate `KIRI_SHARE_CONFIG` leaves an existing Kiri Cloud sign-in alone.
+The status should name `edge.example.net`. If it names `edge.runkiri.com`, that terminal is using Kiri Cloud.
+
+These settings last until you close that terminal, and every program you start from it can read the token. Other terminals and the Kiri app keep using Kiri Cloud. The separate `KIRI_SHARE_CONFIG` leaves an existing Kiri Cloud sign-in alone.
+
+### Use Kumo in every terminal
+
+To make the change permanent and give the token only to `kiri`, define a shell function instead of exporting the variables. Save this as `~/.config/kumo/kiri.zsh`:
+
+```sh
+kiri() {
+  KIRI_SHARE_SERVER=edge.example.net \
+  KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json" \
+  KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")" \
+  command kiri "$@"
+}
+```
+
+Load it from `~/.zshrc`, then open a new terminal:
+
+```sh
+echo 'source "$HOME/.config/kumo/kiri.zsh"' >> ~/.zshrc
+```
+
+Run `command kiri share ...` when you want Kiri Cloud. Scripts do not read `~/.zshrc`, so set the variables in the script instead. Remove the line from `~/.zshrc` to undo the change.
+
+### Use Kumo in the Kiri app
+
+The app does not read your shell settings. Quit it, then reopen it with the variables:
+
+```sh
+open --env KIRI_SHARE_SERVER=edge.example.net \
+  --env KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json" \
+  --env KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")" \
+  /Applications/Kiri.app
+```
+
+`open` ignores the variables if the app is already running. Containers keep running while the app is closed, unless you have set Kiri to stop them when it quits. The app returns to Kiri Cloud the next time it starts without these variables, including after you restart the Mac.
+
+With Kiri 0.3.4, the Share page still says "Kiri Cloud" and "Signed in with GitHub" when it is using Kumo. Look at the figures instead: Kumo reports no monthly cap and no speed limit. The address of a share also tells you which server it uses. Kumo's end in your share domain and Kiri Cloud's end in `.runkiri.cloud`.
 
 ## 9. Share containers
 
@@ -186,7 +232,9 @@ docker run -d --rm --name hello -p 127.0.0.1::80 busybox:1.37.0 \
 kiri share hello
 ```
 
-Open the address Kiri prints, ideally from a phone on mobile data so the visit comes from another network.
+Open the address Kiri prints, ideally from a phone on mobile data so the visit comes from another network. The browser first shows a notice from Kumo, or a passcode form if you used `--auth`.
+
+Test in a browser to see what visitors see. `curl` skips the notice, and gets a 401 from a share with `--auth` unless you pass the credentials with `-u`. [Visitor pages](security.md#visitor-pages) explains the difference.
 
 | Goal | Command |
 | --- | --- |
@@ -197,7 +245,7 @@ Open the address Kiri prints, ideally from a phone on mobile data so the visit c
 | Require a username and password | `kiri share hello --auth USER:PASS` |
 | Stop sharing | Ctrl-C |
 
-Run each share in its own terminal, with the variables from step 8 set in each one. Anyone with the address can open a share unless you use `--auth` or the application has its own login. A running share keeps its address through reconnects and Kumo restarts. Stopping it and starting it again gives a new address.
+Run each share in its own terminal, using the function or variables from step 8. Anyone with the address can open a share unless you use `--auth` or the application has its own login. A running share keeps its address through reconnects and Kumo restarts. Stopping it and starting it again gives a new address.
 
 Remove the test container with `docker stop hello`.
 
@@ -230,14 +278,38 @@ The log should report `TLS certificate reloaded`. To automate renewal, use a DNS
 
 ### Update Kumo
 
-Repeat the `git archive` command from step 5, then rebuild. The configuration, certificate and token are not in the archive, so they stay in place.
+Restarting Kumo briefly interrupts running shares. On the Mac, check whether there are any:
+
+```sh
+curl -sS -H "Authorization: Bearer $(cat ~/.config/kumo/token)" \
+  https://edge.example.net/metrics | grep '^kumo_active_sessions'
+```
+
+On the server, keep the current image so you can go back to it:
+
+```sh
+docker tag kumo:local kumo:previous
+```
+
+Repeat the `git archive` command from step 5 on the Mac. The configuration, certificate and token are not in the archive, so they stay in place. Then, on the server, build before you restart. The old version keeps serving during the build, which can take about six minutes on one vCPU.
 
 ```sh
 cd /opt/kumo
-docker compose up -d --build
+docker compose build && docker compose up -d
+docker compose logs --tail=5 kumo
 ```
 
-Shares reconnect at the same addresses when the new container starts.
+The log should show `listening`. Shares reconnect at the same addresses when the new container starts. From the Mac, repeat the `readyz` check from step 7 and open a share.
+
+To go back to the previous version, run this on the server:
+
+```sh
+cd /opt/kumo
+docker tag kumo:previous kumo:local
+docker compose up -d --no-build
+```
+
+This restores the program, not the source files or `kumo.toml`. Remove any setting you added for the new version first, because an older Kumo refuses to start with settings it does not know.
 
 ### Remove the server
 
@@ -250,8 +322,9 @@ Destroy the instance in Vultr to stop the charges, and delete the two A records.
 | Vultr says `Failed to add SSH Key` or its order page stays empty | The console may be responding slowly. Reload and try again after a few minutes. |
 | `Permission denied (publickey)` | Run `ssh-add -l` to check the key is loaded. Check that the instance was created with that key. |
 | You lost the key's passphrase | Create a new key, add it to Vultr, and use **Settings → Reinstall SSH Keys** on the instance. This **erases the server** and keeps its IP address. If you can still log in another way, add the new key to `~/.ssh/authorized_keys` instead. |
-| SSH warns that the host key changed | Expected after a reinstall. Run `ssh-keygen -R 203.0.113.10` and connect again. If you did not reinstall, stop and find out why. |
+| SSH warns that the host key changed | Expected after a reinstall. Run `ssh-keygen -R 203.0.113.10`, connect again, and check the new fingerprint as in step 2. If you did not reinstall, stop and find out why. |
 | `curl` reaches the edge but a monitoring tool cannot connect | The edge name requires clients to offer `http/1.1` through ALPN. Some older clients do not, including Python 3.9's `urllib`. Share addresses do not have this requirement. |
-| `kiri share` says you are not signed in to `edge.runkiri.com` | That terminal is using Kiri Cloud. Set the three variables from step 8. |
+| `kiri share` says you are not signed in to `edge.runkiri.com` | That terminal is using Kiri Cloud. Use the function or variables from step 8. |
+| A share address ends in `.runkiri.cloud` | It went through Kiri Cloud. For the app, quit it and [reopen it with the Kumo settings](#use-kumo-in-the-kiri-app). |
 
 The [deployment guide](deployment.md#troubleshooting) covers visitor error codes and Compose failures.
