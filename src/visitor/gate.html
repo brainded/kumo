@@ -1,0 +1,21 @@
+    <p><code>{{host}}</code> is shared through Kumo from someone's own computer. Ask the person who sent you the link for the passcode.</p>
+    <form method="post" action="/.kumo/unlock" class="gate">
+      <input type="hidden" name="next" value="{{next}}">
+      <div class="field">
+        <label for="code">Passcode</label>
+        <input id="code" name="passcode" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="1024" required autofocus {{invalid}}>
+        {{error}}
+      </div>
+      <details {{open}}>
+        <summary>I was given a name as well</summary>
+        <div class="field">
+          <label for="who">Name</label>
+          <input id="who" name="name" type="text" value="{{name}}" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="256">
+        </div>
+      </details>
+      <div class="submit">
+        <button class="button">Open site</button>
+        {{abuse}}
+      </div>
+    </form>
+    <p class="fine">Only continue if you know who sent you this link. Kumo doesn't host or check what it serves. <strong>Never type your own passwords, bank or card details there</strong> unless you are sure it's yours.</p>

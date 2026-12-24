@@ -24,6 +24,9 @@ pub struct Config {
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
     pub token_file: PathBuf,
+    /// An email address or HTTPS page for the "Report abuse" links.
+    #[serde(default)]
+    pub abuse_contact: Option<String>,
     #[serde(default = "default_connections")]
     pub max_connections: usize,
     /// Zero selects one eighth of max_connections.
@@ -75,6 +78,22 @@ pub fn under_domain(host: &str, domain: &str) -> bool {
         .is_some_and(dns_label)
 }
 
+fn valid_contact(contact: &str) -> bool {
+    if !contact.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    if let Some(rest) = contact.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    contact.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty()
+            && user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            && domain.split('.').all(dns_label)
+    })
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = String::from_utf8(read_file(path, 64 * 1024).context("read configuration")?)
@@ -89,6 +108,7 @@ impl Config {
             "cert_file",
             "key_file",
             "token_file",
+            "abuse_contact",
             "max_connections",
             "max_connections_per_ip",
             "max_sessions",
@@ -147,6 +167,12 @@ impl Config {
                 && !self.edge_host.ends_with(&format!(".{}", self.share_domain)),
             "edge_host must be outside a share_domain that leaves room for generated names"
         );
+        if let Some(contact) = &self.abuse_contact {
+            ensure!(
+                valid_contact(contact),
+                "abuse_contact must be an email address or an https:// URL"
+            );
+        }
         ensure!(self.public_port > 0, "public_port must be positive");
         if self.max_connections_per_ip == 0 {
             self.max_connections_per_ip = (self.max_connections / 8).max(1);
@@ -243,6 +269,29 @@ mod tests {
             "demo.share.example.net.invalid",
         ] {
             assert!(!under_domain(host, "share.example.net"));
+        }
+    }
+
+    #[test]
+    fn abuse_contact_is_an_address_or_https_page() {
+        for contact in [
+            "abuse@example.net",
+            "a.b+c@example.net",
+            "https://example.net/r?a=1",
+        ] {
+            assert!(valid_contact(contact));
+        }
+        for contact in [
+            "",
+            "abuse",
+            "@example.net",
+            "a@b c",
+            "https://",
+            "http://example.net",
+            "javascript:alert(1)",
+            "a?cc=b@example.net",
+        ] {
+            assert!(!valid_contact(contact));
         }
     }
 

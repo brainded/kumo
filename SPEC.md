@@ -20,6 +20,7 @@ Deploy a single Rust process on a VPS. Provide a container image and a Compose e
 | `cert_file`, `key_file` | `/run/tls/fullchain.pem`, `/run/tls/key.pem` | PEM chain and private key |
 | `token_file` | `/run/secrets/kumo_token` | One operator-generated random token, at least 32 random bytes encoded as hex |
 | `public_port` | `443` | HTTPS port in visitor URLs and accepted Host values, independent of the bind port |
+| `abuse_contact` | `abuse@example.net` | Optional email address or HTTPS page for "Report abuse" links |
 | `max_connections` | `2048` | Combined TLS, publisher, API and visitor connection capacity |
 | `stream_idle_secs` | `300` | Idle stream and blocked visitor write timeout in seconds |
 | `max_sessions` | `128` | Process capacity, configurable |
@@ -45,7 +46,7 @@ kiri share 3000 --name demo --no-reserve --json
 
 Expect a live event with a URL such as `https://demo-g7k4p2fr6wm5.share.example.net`. A bare port or container name works without naming flags. Use `--no-reserve` with explicit names to skip Kiri's reservation API. Use `KIRI_SHARE_CA` for a private test CA and `KIRI_SHARE_CONNECT` to override the TCP destination without changing SNI or the API Host. Visitor browsers must also trust the certificate.
 
-**Exposure:** Anyone with the URL can access a share by default. The Kumo token authorizes publishers. For visitor authentication use Kiri's local `--auth` option. Kumo terminates HTTPS and can see application data. Only use an edge you trust. Kiri's server override also redirects diagnostic submissions. Kumo rejects them without storing bodies.
+**Exposure:** Anyone with the URL can access a share by default. The Kumo token authorizes publishers. Browsers see a notice before a share without a passcode. For visitor authentication use Kiri's local `--auth` option. Kumo terminates HTTPS and can see application data. Only use an edge you trust. Kiri's server override also redirects diagnostic submissions. Kumo rejects them without storing bodies.
 
 ## Connection routing
 
@@ -64,7 +65,7 @@ Select by TLS SNI and ALPN before reading application data.
 | Single label under share domain | `http/1.1` or absent | Route to the live share |
 | Other combinations | Any | Reject |
 
-Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one HTTP Host matching SNI after allowing a bare hostname or its configured public HTTPS port. Reject missing, duplicate or conflicting authorities before forwarding. Unknown shares return 404. A visitor request for `/v1/whoami` goes to the shared application only.
+Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one HTTP Host matching SNI after allowing a bare hostname or its configured public HTTPS port. Reject missing, duplicate or conflicting authorities before forwarding. Unknown shares return 404, with an offline page for browser navigation. Kumo answers `/.kumo/unlock`, `/.kumo/continue` and its two font paths itself on every share. A visitor request for `/v1/whoami` goes to the shared application only.
 
 ## Publisher protocol
 
@@ -81,7 +82,7 @@ Pin the upstream Rust `kiri-share-proto` crate at the revision below. Use its co
 | --- | --- |
 | `rate` | 0, no bandwidth quota |
 | `remaining` | 18446744073709551615, no transfer quota |
-| `warning` | false |
+| `warning` | true, browsers see a notice first |
 | `domains`, `lane_key` | Empty strings |
 | `lanes`, `window` | 0, single connection and default credit |
 
@@ -105,7 +106,7 @@ Example 200 response at the start of a month:
 {
   "login": "kumo",
   "trust": 0,
-  "limits": { "tunnels": null, "rate": 0, "warning": false },
+  "limits": { "tunnels": null, "rate": 0, "warning": true },
   "usage": { "used": 0, "cap": 18446744073709551615 }
 }
 ```

@@ -5,6 +5,8 @@ public_port = 443
 cert_file = "/run/tls/fullchain.pem"
 key_file = "/run/tls/key.pem"
 token_file = "/run/secrets/kumo_token"
+# An email address or https:// page. Adds "Report abuse" to the visitor pages.
+# abuse_contact = "abuse@example.net"
 
 max_connections = 2048
 max_sessions = 128

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>{{title}} · {{host}}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 -6 40 40'%3E%3Cpath d='M18 24h14a7 7 0 0 0 1-13.9A9 9 0 0 0 16 9.8 7.2 7.2 0 0 0 18 24z' fill='%238E9BFF'/%3E%3Ccircle cx='24' cy='16' r='1.8' fill='%230D0F1C'/%3E%3Ccircle cx='30' cy='16' r='1.8' fill='%230D0F1C'/%3E%3C/svg%3E">
+<style nonce="{{nonce}}">
+@font-face { font-family: Inter; font-weight: 400 700; font-display: swap; src: url("/.kumo/inter.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400 700; font-display: swap; src: url("/.kumo/jetbrains-mono.woff2") format("woff2"); }
+:root {
+  --ground: #0d0f1c;
+  --card: #15182a;
+  --line: #282d49;
+  --ink: #eceefb;
+  --muted: #9ba1c0;
+  --faint: #8d93b3;
+  --accent: #8e9bff;
+  --teal: #4fd1c5;
+  --mono: "JetBrains Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  margin: 0;
+  padding: 32px 16px;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: Inter, system-ui, sans-serif;
+}
+main { width: 100%; max-width: 482px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.content, form.gate { display: flex; flex-direction: column; gap: 14px; }
+.content { padding: 28px 24px 24px; }
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand b { font-size: 22px; letter-spacing: -.02em; }
+.brand span { font-size: 13px; font-weight: 600; color: var(--muted); }
+h1 { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 700; letter-spacing: -.01em; }
+p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--muted); }
+strong { color: var(--ink); }
+code { padding: 2px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--ground); color: var(--ink); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+a { color: #c5cbff; }
+a:hover { color: #fff; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+.actions.flush { padding-top: 0; }
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--ground);
+  font: 600 13px Inter, system-ui, sans-serif;
+  text-decoration: none;
+  cursor: pointer;
+}
+.button:hover { background: #a5afff; color: var(--ground); }
+.button.quiet { border: 1px solid var(--line); background: transparent; color: var(--ink); }
+.button.quiet:hover { background: var(--line); }
+:is(a, button, summary):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+label { font-size: 13px; font-weight: 600; }
+input { width: 100%; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--ground); color: var(--ink); font: 500 14px var(--mono); }
+input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px #8e9bff33; }
+input[aria-invalid] { border-color: #ff7a90; box-shadow: 0 0 0 3px #ff7a9033; }
+/* Phones zoom the page when a focused field is smaller than 16px. */
+@media (pointer: coarse) { input { font-size: 16px; } }
+.error { font-size: 12px; line-height: 1.5; color: #ff9dae; }
+summary { display: flex; align-items: center; width: fit-content; min-height: 44px; color: var(--muted); font-size: 12px; list-style: none; cursor: pointer; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: "▸"; margin-right: 4px; }
+details[open] summary::before { content: "▾"; }
+details .field { gap: 8px; padding-top: 8px; }
+.submit { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.report { padding: 14px 0; color: var(--muted); font-size: 12px; }
+.fine { font-size: 11px; line-height: 1.7; color: var(--faint); }
+.path { display: flex; align-items: center; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); color: var(--muted); font-size: 12px; }
+.path i { flex: 1; border-top: 1px dashed #59608a; }
+.path i:first-of-type { border-color: var(--teal); }
+.path b { color: var(--ink); font-weight: 600; }
+.path em { color: #ff9dae; font-style: normal; }
+.stripe { height: 2px; background: linear-gradient(90deg, transparent, var(--teal), var(--accent), #b57cf6, transparent); }
+.promo { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 18px 24px; font-size: 13px; }
+.promo div { flex: 1 1 260px; }
+.promo b { display: block; font-weight: 600; }
+.promo span { display: block; margin-top: 3px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.promo a { padding: 12px 0; color: var(--accent); font-weight: 600; text-decoration: none; }
+.promo a:hover { color: #fff; }
+.foot { padding: 0 24px 22px; }
+.foot code { padding: 1px 5px; font-size: inherit; white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <div class="content">
+    <div class="brand">
+      <svg width="40" height="28" viewBox="0 0 40 28" aria-hidden="true"><path d="M3 11h7M0 16h9M4 21h7" stroke="#eceefb" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M18 24h14a7 7 0 0 0 1-13.9A9 9 0 0 0 16 9.8 7.2 7.2 0 0 0 18 24z" fill="#8e9bff"/><circle cx="24" cy="16" r="1.8" fill="#0d0f1c"/><circle cx="30" cy="16" r="1.8" fill="#0d0f1c"/></svg>
+      <b>kumo</b> <span>Share</span>
+    </div>
+    <h1>{{title}}</h1>
+{{content}}  </div>
+  <div class="stripe"></div>
+  <div class="promo">
+    <div><b>Run your own share host</b> <span>Put your Kiri containers online with links on your own domain, served by Kumo.</span></div>
+    <a href="https://github.com/brainded/kumo">Get Kumo →</a>
+  </div>
+{{footer}}</main>
+<script nonce="{{nonce}}">
+// Keep a link to a section or a client-side route intact across the redirect.
+for (const form of document.forms) form.action += location.hash;
+</script>
+</body>
+</html>

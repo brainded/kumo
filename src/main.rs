@@ -8,7 +8,7 @@ mod protocol;
 mod server;
 mod session;
 mod tunnel;
-mod unlock;
+mod visitor;
 
 use std::path::PathBuf;
 

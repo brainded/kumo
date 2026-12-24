@@ -12,16 +12,23 @@ Issued labels contain a tag keyed by the token. Any holder of the token can recl
 
 Send SIGHUP after replacing the certificate and key files. New connections use the new certificate and existing ones continue. If the files are unusable, Kumo logs the error and keeps the certificate it has.
 
-## Password page
+## Visitor pages
 
-`kiri share --auth` makes Kiri answer unauthenticated requests with an HTTP Basic challenge. When a browser navigates to such a share, Kumo shows a password page in place of that challenge. The page takes the passcode, or `user:password` when the share has a username. Other clients still receive Kiri's challenge and can send Basic credentials directly.
+Kumo shows its own pages to browsers that open a share. Requests that are not a page being opened, such as those from curl, webhooks and scripts, pass through without them.
 
-Kiri checks the password on the publisher's machine. Kumo encrypts what the visitor entered into a cookie and presents it to Kiri on each request, so it keeps no list of passwords or sessions. The cookie uses AES-256-GCM with a key derived from the publisher token and works only for the hostname that issued it. It expires after 12 hours, when the share's password changes, or when the publisher token is rotated. Browsers keep it from scripts, and Kumo removes it before forwarding. Kiri strips the password itself before the request reaches the application. If you turn protection off on a live share in the Kiri app, the application can receive the old password in the Authorization header from browsers that already unlocked it.
+- **Notice.** A share without a passcode opens on a notice that it comes from someone's computer. Continuing sets a cookie that hides the notice for 12 hours on that share. Clients can skip it by sending the `kumo-skip-warning` header.
+- **Passcode form.** A share published with `kiri share --auth` opens on a form in place of Kiri's HTTP Basic challenge. It takes the passcode, and a name when the share uses `USER:PASS`.
+- **Offline.** A hostname that nobody is publishing returns 404 with a page that says so.
 
-- Neither Kumo nor Kiri limits password attempts. Use a long random password, such as the output of `openssl rand -base64 18`.
-- Kumo answers `/.kumo/unlock` itself on every share hostname. Applications cannot use that path.
-- Kiri uses the Authorization header for the share password, so an application behind `--auth` cannot receive its own bearer tokens in that header.
-- Browsers do not apply credentials written into a link, as in `https://user:password@host/`. Visitors enter them on the page.
+To choose between the notice and the form, Kumo sends the publisher a `HEAD /` request with the user agent `Kumo`. An application without a passcode sees one for each browser visit that shows the notice. Kumo does not forward the visitor's own request until they continue.
+
+Kiri checks the passcode on the publisher's machine. Kumo encrypts what the visitor entered into a cookie and presents it to Kiri on each request, so it keeps no list of passcodes or sessions. The cookie uses AES-256-GCM with a key derived from the publisher token and works only for the hostname that issued it. It expires after 12 hours, when the share's passcode changes, or when the publisher token is rotated. Browsers keep it from scripts, and Kumo removes it before forwarding. Kiri strips the passcode itself before the request reaches the application. If you turn protection off on a live share in the Kiri app, the application can receive the old passcode in the Authorization header from browsers that already unlocked it.
+
+- Neither Kumo nor Kiri limits passcode attempts. Use a long random passcode, such as the output of `openssl rand -base64 18`.
+- Kumo answers `/.kumo/unlock`, `/.kumo/continue`, `/.kumo/inter.woff2` and `/.kumo/jetbrains-mono.woff2` itself on every share hostname. Applications cannot use those paths.
+- Kiri uses the Authorization header for the share passcode, so an application behind `--auth` cannot receive its own bearer tokens in that header.
+- Browsers do not apply credentials written into a link, as in `https://user:password@host/`. Visitors enter them in the form.
+- The "Report abuse" links appear only when `abuse_contact` is set.
 
 ## Resource limits
 

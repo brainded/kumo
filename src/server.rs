@@ -226,6 +226,7 @@ impl State {
                     public_port: self.config.public_port,
                     remote,
                     token: &self.token,
+                    abuse_contact: self.config.abuse_contact.as_deref(),
                     publishers: &self.publishers,
                     stop: &self.stop,
                     active_connections: self.config.max_connections
