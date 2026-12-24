@@ -1,15 +1,20 @@
-use std::{convert::Infallible, net::IpAddr, sync::Mutex, time::Duration};
+use std::{
+    convert::Infallible,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
     body::{Body as _, Incoming},
     client::conn::http1 as client,
     header::{
         AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
-        SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+        SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, USER_AGENT,
     },
     server::conn::http1,
     service::service_fn,
@@ -18,7 +23,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use tokio::{io::copy_bidirectional, net::TcpStream};
+use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
@@ -26,10 +31,14 @@ use crate::{
     config::Token,
     http_io::{self, MAX_HEAD},
     session::Publishers,
-    tunnel::OpenError,
+    tunnel::{OpenError, Tunnel},
+    visitor::{self, Site, Visit},
 };
 
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+/// How long to wait for Kiri before treating a share as unlocked.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 #[derive(Clone, Copy)]
 pub struct RequestContext<'a> {
@@ -38,6 +47,7 @@ pub struct RequestContext<'a> {
     pub public_port: u16,
     pub remote: IpAddr,
     pub token: &'a Token,
+    pub abuse_contact: Option<&'a str>,
     pub publishers: &'a Publishers,
     pub stop: &'a CancellationToken,
     pub active_connections: usize,
@@ -106,9 +116,28 @@ async fn respond(
     if context.edge {
         return account(&req, context);
     }
-    let Some(tunnel) = context.publishers.route(context.hostname) else {
-        return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
+    let authority = if context.public_port == 443 {
+        context.hostname.to_owned()
+    } else {
+        format!("{}:{}", context.hostname, context.public_port)
     };
+    let site = Site {
+        hostname: context.hostname,
+        authority,
+        token: context.token,
+        abuse_contact: context.abuse_contact,
+    };
+    if visitor::owns(req.uri().path()) {
+        return visitor::answer(req, &site).await;
+    }
+    let Some(tunnel) = context.publishers.route(context.hostname) else {
+        return share_not_found(&req, &site);
+    };
+    let visit = Visit::admit(&mut req, &site);
+    if visit.unannounced() {
+        let locked = locked(&tunnel, context, visitor_done).await;
+        return visit.first_page(&site, locked);
+    }
     let mut websocket = None;
     if req.headers().contains_key(UPGRADE) || connection_has_upgrade(req.headers()) {
         let Some(accept) = websocket_accept(&req) else {
@@ -149,9 +178,7 @@ async fn respond(
                 json!({"error": "visitor capacity exhausted"}),
             );
         }
-        Err(OpenError::Unavailable) => {
-            return response(StatusCode::NOT_FOUND, json!({"error": "share not found"}));
-        }
+        Err(OpenError::Unavailable) => return share_not_found(&req, &site),
     };
     let Ok((mut send, connection)) = client::Builder::new()
         .max_buf_size(MAX_HEAD)
@@ -166,6 +193,9 @@ async fn respond(
     let Ok(mut res) = send.send_request(req).await else {
         return bad_gateway();
     };
+    if let Some(page) = visit.respond(&mut res, &site) {
+        return page;
+    }
     let switching = res.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switching {
         let Some((visitor, accept)) = websocket else {
@@ -187,6 +217,41 @@ async fn respond(
     }
     set_connection(&mut parts.headers, switching);
     Response::from_parts(parts, body.boxed_unsync())
+}
+
+/// Ask whether Kiri wants a passcode, without forwarding the visitor's request.
+/// A share without one passes this to its application as a plain `HEAD /`.
+async fn locked(
+    tunnel: &Arc<Tunnel>,
+    context: RequestContext<'_>,
+    visitor_done: &CancellationToken,
+) -> bool {
+    let done = visitor_done.child_token();
+    let _release_stream = done.clone().drop_guard();
+    let Ok(pipe) = tunnel.open(context.remote, done.clone()) else {
+        return false;
+    };
+    let request = Request::head("/")
+        .header(HOST, context.hostname)
+        .header(USER_AGENT, "Kumo")
+        .header(CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .expect("hostname is a valid header");
+    let probe = async {
+        let (mut send, connection) = client::handshake(TokioIo::new(pipe)).await.ok()?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        send.send_request(request).await.ok()
+    };
+    matches!(timeout(PROBE_TIMEOUT, probe).await, Ok(Some(res)) if visitor::challenged(&res))
+}
+
+fn share_not_found(req: &Request<Incoming>, site: &Site<'_>) -> Response<Body> {
+    if visitor::is_navigation(req) {
+        return visitor::offline_page(req, site);
+    }
+    response(StatusCode::NOT_FOUND, json!({"error": "share not found"}))
 }
 
 struct UpgradeRelay {
@@ -335,7 +400,7 @@ fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Bod
         json!({
             "login": "kumo",
             "trust": 0,
-            "limits": {"tunnels": null, "rate": 0, "warning": false},
+            "limits": {"tunnels": null, "rate": 0, "warning": true},
             "usage": {"used": used, "cap": u64::MAX}
         }),
     )
@@ -352,13 +417,17 @@ fn response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
     body_response(status, "application/json", value.to_string())
 }
 
-fn body_response(status: StatusCode, content_type: &'static str, value: String) -> Response<Body> {
+pub fn body_response(
+    status: StatusCode,
+    content_type: &'static str,
+    value: impl Into<Bytes>,
+) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .header(CONNECTION, "close")
         .body(
-            Full::new(Bytes::from(value))
+            Full::new(value.into())
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         )

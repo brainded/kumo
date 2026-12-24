@@ -261,7 +261,7 @@ pub async fn accept(
             url: &url,
             rate: 0,
             remaining: u64::MAX,
-            warning: false,
+            warning: true,
             domains: "",
             lanes: 0,
             lane_key: "",

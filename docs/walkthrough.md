@@ -193,7 +193,8 @@ Open the address Kiri prints, ideally from a phone on mobile data so the visit c
 | Share a container by name | `kiri share hello` |
 | Share a local port | `kiri share 3000` |
 | Suggest the start of the address | `kiri share hello --name demo --no-reserve` |
-| Require a login | `kiri share hello --auth USER:PASS` |
+| Require a password | `kiri share hello --auth PASSWORD` |
+| Require a username and password | `kiri share hello --auth USER:PASS` |
 | Stop sharing | Ctrl-C |
 
 Run each share in its own terminal, with the variables from step 8 set in each one. Anyone with the address can open a share unless you use `--auth` or the application has its own login. A running share keeps its address through reconnects and Kumo restarts. Stopping it and starting it again gives a new address.

@@ -7,6 +7,7 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim
 COPY LICENSE /usr/share/doc/kumo/LICENSE
+COPY src/visitor/FONTS-LICENSE.txt /usr/share/doc/kumo/FONTS-LICENSE.txt
 COPY --from=build /build/target/release/kumo /usr/local/bin/kumo
 USER 65532:65532
 EXPOSE 8443/tcp
