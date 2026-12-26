@@ -162,7 +162,7 @@ impl Config {
             );
         }
         ensure!(
-            self.share_domain.len() <= 199
+            self.share_domain.len() <= 189
                 && self.edge_host != self.share_domain
                 && !self.edge_host.ends_with(&format!(".{}", self.share_domain)),
             "edge_host must be outside a share_domain that leaves room for generated names"
@@ -214,11 +214,21 @@ impl Token {
         Ok(Self(value.as_bytes().try_into()?))
     }
 
-    pub fn matches(&self, value: &[u8]) -> bool {
+    fn matches(&self, value: &[u8]) -> bool {
         let Ok(value) = <&[u8; 64]>::try_from(value) else {
             return false;
         };
         bool::from(self.0.ct_eq(value))
+    }
+
+    /// Check a credential of the form `TOKEN` or `USER:TOKEN`, and return the
+    /// user it names. The user is a claim: every publisher has the same token.
+    pub fn login<'a>(&self, credential: &'a str) -> Option<Option<&'a str>> {
+        let (user, token) = match credential.rsplit_once(':') {
+            Some((user, token)) => (Some(user), token),
+            None => (None, credential),
+        };
+        self.matches(token.as_bytes()).then_some(user)
     }
 
     /// Authenticate the issued share label made of `prefix` and `nonce`.
@@ -292,6 +302,18 @@ mod tests {
             "a?cc=b@example.net",
         ] {
             assert!(!valid_contact(contact));
+        }
+    }
+
+    #[test]
+    fn login_separates_the_user_from_the_token() {
+        let secret = "a".repeat(64);
+        let token = Token([b'a'; 64]);
+        assert_eq!(token.login(&secret), Some(None));
+        assert_eq!(token.login(&format!("ada:{secret}")), Some(Some("ada")));
+        assert_eq!(token.login(&format!(":{secret}")), Some(Some("")));
+        for credential in ["", "ada", "ada:", "ada:wrong", &format!("{secret}:ada")] {
+            assert_eq!(token.login(credential), None);
         }
     }
 

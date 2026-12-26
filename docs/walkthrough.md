@@ -194,7 +194,7 @@ To make the change permanent and give the token only to `kiri`, define a shell f
 kiri() {
   KIRI_SHARE_SERVER=edge.example.net \
   KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json" \
-  KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")" \
+  KIRI_SHARE_TOKEN="${KUMO_USER:+${KUMO_USER}:}$(cat "$HOME/.config/kumo/token")" \
   command kiri "$@"
 }
 ```
@@ -205,6 +205,8 @@ Load it from `~/.zshrc`, then open a new terminal:
 echo 'source "$HOME/.config/kumo/kiri.zsh"' >> ~/.zshrc
 ```
 
+If several people use the server, each can add `export KUMO_USER=their-github-username` to `~/.zshrc` to put [their name in their URLs](deployment.md#usernames-in-urls). Leave it unset otherwise.
+
 Run `command kiri share ...` when you want Kiri Cloud. Scripts do not read `~/.zshrc`, so set the variables in the script instead. Remove the line from `~/.zshrc` to undo the change.
 
 ### Use Kumo in the Kiri app
@@ -214,7 +216,7 @@ The app does not read your shell settings. Quit it, then reopen it with the vari
 ```sh
 open --env KIRI_SHARE_SERVER=edge.example.net \
   --env KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json" \
-  --env KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")" \
+  --env KIRI_SHARE_TOKEN="${KUMO_USER:+${KUMO_USER}:}$(cat "$HOME/.config/kumo/token")" \
   /Applications/Kiri.app
 ```
 
