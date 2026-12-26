@@ -1,6 +1,25 @@
-# Kumo
+<div align="center">
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/kumo-logo-on-dark.svg">
+    <img src="brand/logo/kumo-logo-on-light.svg" alt="Kumo" width="340">
+  </picture>
+</h1>
+<p>A self-hosted server for Kiri Share, written in Rust.</p>
+<p align="center">
+  <strong>
+    <a href="#start-kumo">Start</a> ·
+    <a href="docs/walkthrough.md">Walkthrough</a> ·
+    <a href="docs/deployment.md">Deployment</a> ·
+    <a href="docs/security.md">Security</a> ·
+    <a href="https://github.com/libracoder/kiri">Kiri</a>
+  </strong>
+</p>
+</div>
 
-Kumo is an independent, Apache-2.0 self-hosted server for Kiri Share. Publish local ports and containers over HTTPS with the existing `kiri share` CLI, your own domain, and one publisher token. Available capacity depends on your server and its configured connection, session, and stream limits.
+---
+
+Kumo is an independent, Apache-2.0 self-hosted server for [Kiri](https://github.com/libracoder/kiri) Share. Publish local ports and containers over HTTPS with the existing `kiri share` CLI, your own domain, and one publisher token. Available capacity depends on your server and its configured connection, session, and stream limits.
 
 ## Start Kumo
 
@@ -17,7 +36,7 @@ For a native installation, build with `cargo build --locked --release` and run `
 
 ## Publish a local app
 
-With your local service listening on port 3000, use a separate Kiri configuration and the token from your VPS.
+With [Kiri](https://github.com/libracoder/kiri#install) installed and your local service listening on port 3000, use a separate Kiri configuration and the token from your VPS.
 
 ```sh
 export KIRI_SHARE_SERVER=edge.example.net
