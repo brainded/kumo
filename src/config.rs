@@ -72,21 +72,10 @@ pub fn dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Whether `host` is a share name, `LABEL.DOMAIN` or `LABEL.USER.DOMAIN`.
 pub fn under_domain(host: &str, domain: &str) -> bool {
     host.strip_suffix(domain)
         .and_then(|prefix| prefix.strip_suffix('.'))
-        .is_some_and(|prefix| match prefix.split_once('.') {
-            Some((label, user)) => dns_label(label) && dns_label(user),
-            None => dns_label(prefix),
-        })
-}
-
-/// The DNS label for a GitHub username. Enterprise-managed usernames contain
-/// an underscore, which hostnames cannot.
-pub fn user_label(user: &str) -> Option<String> {
-    let label = user.to_ascii_lowercase().replace('_', "-");
-    (label.len() <= 39 && dns_label(&label)).then_some(label)
+        .is_some_and(dns_label)
 }
 
 fn valid_contact(contact: &str) -> bool {
@@ -173,7 +162,7 @@ impl Config {
             );
         }
         ensure!(
-            self.share_domain.len() <= 199
+            self.share_domain.len() <= 189
                 && self.edge_host != self.share_domain
                 && !self.edge_host.ends_with(&format!(".{}", self.share_domain)),
             "edge_host must be outside a share_domain that leaves room for generated names"
@@ -280,16 +269,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_domain_allows_a_label_and_a_user() {
-        for host in ["demo.share.example.net", "demo.ada.share.example.net"] {
-            assert!(under_domain(host, "share.example.net"));
-        }
+    fn route_domain_requires_one_dns_label() {
+        assert!(under_domain("demo.share.example.net", "share.example.net"));
         for host in [
             "share.example.net",
             "notshare.example.net",
-            "a.b.c.share.example.net",
-            ".ada.share.example.net",
-            "demo..share.example.net",
+            "a.b.share.example.net",
             "-demo.share.example.net",
             "demo.share.example.net.invalid",
         ] {
@@ -317,16 +302,6 @@ mod tests {
             "a?cc=b@example.net",
         ] {
             assert!(!valid_contact(contact));
-        }
-    }
-
-    #[test]
-    fn github_usernames_become_dns_labels() {
-        assert_eq!(user_label("Ada-L").as_deref(), Some("ada-l"));
-        assert_eq!(user_label("ada_corp").as_deref(), Some("ada-corp"));
-        let long = "a".repeat(40);
-        for user in ["", "-ada", "ada-", "a.b", "a b", "adá", &long] {
-            assert_eq!(user_label(user), None);
         }
     }
 

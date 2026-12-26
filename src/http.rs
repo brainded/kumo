@@ -28,9 +28,9 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{Token, user_label},
+    config::Token,
     http_io::{self, MAX_HEAD},
-    session::Publishers,
+    session::{Publishers, user_label},
     tunnel::{OpenError, Tunnel},
     visitor::{self, Site, Visit},
 };

@@ -10,7 +10,7 @@ Generate the token with `openssl rand -hex 32`. The secret file contains the hex
 
 Issued labels contain a tag keyed by the token. Any holder of the token can reclaim a released label it knows, so treat the token as authority over every share.
 
-A publisher can name a user in front of the token to publish under [their own name](deployment.md#usernames-in-urls). The name is a label for telling shares apart, not an identity. Anyone with the token can use any name the certificate covers, and removing one person means rotating the token for everyone.
+A publisher can send a username in front of the token to put [their name in their URLs](deployment.md#usernames-in-urls). The name is a label for telling shares apart, not an identity. Anyone with the token can use any name, and removing one person means rotating the token for everyone.
 
 Send SIGHUP after replacing the certificate and key files. New connections use the new certificate and existing ones continue. If the files are unusable, Kumo logs the error and keeps the certificate it has.
 

@@ -205,7 +205,7 @@ Load it from `~/.zshrc`, then open a new terminal:
 echo 'source "$HOME/.config/kumo/kiri.zsh"' >> ~/.zshrc
 ```
 
-If several people use the server, each can add `export KUMO_USER=their-github-username` to `~/.zshrc` to get URLs under their own name. The server needs [a DNS record and certificate name for each person](deployment.md#usernames-in-urls) first. Leave it unset otherwise.
+If several people use the server, each can add `export KUMO_USER=their-github-username` to `~/.zshrc` to put [their name in their URLs](deployment.md#usernames-in-urls). Leave it unset otherwise.
 
 Run `command kiri share ...` when you want Kiri Cloud. Scripts do not read `~/.zshrc`, so set the variables in the script instead. Remove the line from `~/.zshrc` to undo the change.
 
@@ -264,7 +264,7 @@ Run these in `/opt/kumo` on the server.
 
 ### Renew the certificate
 
-Shares stop working for visitors when the certificate expires, so set a reminder a few weeks ahead. Repeat step 6 with the new TXT values, including any `*.USER.share.example.net` names you added, then install the files and reload. Running shares stay connected.
+Shares stop working for visitors when the certificate expires, so set a reminder a few weeks ahead. Repeat step 6 with the new TXT values, then install the files and reload. Running shares stay connected.
 
 ```sh
 cd /opt/kumo

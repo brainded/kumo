@@ -30,7 +30,7 @@ kiri share status
 kiri share 3000 --name demo --no-reserve
 ```
 
-To give each person on a team their own URLs, such as `https://demo-g7k4p2fr6wm5.ada.share.example.net`, see [usernames in URLs](docs/deployment.md#usernames-in-urls).
+To tell a team's URLs apart, as in `https://demo-ada-g7k4p2fr6wm5.share.example.net`, see [usernames in URLs](docs/deployment.md#usernames-in-urls).
 
 Open the HTTPS URL that Kiri prints. Run more `kiri share` processes against other local ports or containers with the same token. Visitor traffic is public by default. Use Kiri's `--auth PASSWORD` or `--auth USER:PASS`, or application authentication, when the share should require credentials. Browsers first see a [page from Kumo](docs/security.md#visitor-pages): a notice on open shares, or a passcode form with `--auth`. Tools such as curl skip the notice and use HTTP Basic.
 

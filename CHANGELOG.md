@@ -13,7 +13,7 @@
 - Provide a non-root Docker image, Compose configuration, generated-CA test suites, and deployment and operations guides.
 - Show browsers a passcode form for shares published with `--auth`, and remember the passcode in an encrypted cookie for 12 hours.
 - Show browsers a notice before a share without a passcode, and a page when a share is offline. Clients can skip the notice with the `kumo-skip-warning` header.
-- Accept a username with the token, as `USER:TOKEN`, and issue that publisher's URLs under `USER.` in the share domain when the certificate covers it.
+- Accept a username with the token, as `USER:TOKEN`, and put it in that publisher's URLs.
 - Add an optional `abuse_contact` setting for "Report abuse" links.
 - Add a walkthrough for running Kumo on Vultr and sharing local containers.
 - Document using Kumo from the Kiri app and every terminal, and updating with a way back.

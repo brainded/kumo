@@ -51,7 +51,7 @@ def certificates(root):
     )
     extension = root / "san.ext"
     extension.write_text(
-        f"subjectAltName = DNS:{EDGE},DNS:*.{DOMAIN},DNS:*.ada.{DOMAIN}\nbasicConstraints = CA:FALSE\n"
+        f"subjectAltName = DNS:{EDGE},DNS:*.{DOMAIN}\nbasicConstraints = CA:FALSE\n"
         "keyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n"
         "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n"
     )
@@ -734,17 +734,13 @@ def reclaim(fixture):
 
 
 def users(fixture):
-    """A username sent with the token moves shares under the user's own domain."""
+    """A username sent with the token appears in the share label."""
     with fixture.server():
-        def refusal(user):
+        for user in ("", "a.b"):
             with dial(fixture) as tls:
                 tls.sendall(hello(f"{user}:{fixture.token}"))
                 kind, reason = receive(tls)
-                assert kind == 3, kind
-                return reason.decode()
-
-        assert f"*.bob.{DOMAIN}" in refusal("bob"), "uncovered user must be named"
-        assert "KUMO_USER" in refusal("") and "KUMO_USER" in refusal("a.b")
+                assert kind == 3 and b"KUMO_USER" in reason
         with dial(fixture) as tls:
             tls.sendall(hello("ada:" + "0" * 64))
             assert receive(tls) == (3, b"authentication failed")
@@ -766,17 +762,15 @@ def stock_users(fixture, kiri):
         flags = ("--name", "demo", "--no-reserve")
         with share_process(fixture, kiri, port, *flags, user="Ada") as publisher:
             host = urlsplit(next_url(publisher)).hostname
-            assert host.startswith("demo-") and host.endswith(f".ada.{DOMAIN}"), host
+            assert host.startswith("demo-ada-") and host.count(".") == DOMAIN.count(".") + 1, host
             status, _, body = https(fixture, host)
             assert (status, body) == (200, f"ada / {host}".encode())
-            # The same label without the user is a different, vacant share.
-            assert https(fixture, host.replace(".ada.", "."))[0] == 404
             first.terminate()
             assert first.wait(timeout=8) == 0
             with fixture.server(KUMO_LISTEN=listen):
                 assert urlsplit(next_url(publisher)).hostname == host
                 assert https(fixture, host)[0] == 200
-    print("Stock Kiri usernames: nested URL served and kept after Kumo restarted")
+    print("Stock Kiri usernames: labelled URL served and kept after Kumo restarted")
 
 
 def departures(fixture):

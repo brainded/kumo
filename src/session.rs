@@ -21,7 +21,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{Config, Token, user_label},
+    config::{Config, Token},
     metrics::Usage,
     protocol::{FrameReader, invalid_frame, send, send_encoded},
     server::IpSlot,
@@ -37,6 +37,11 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const NONCE_CHARS: usize = 6;
 const SUFFIX_CHARS: usize = 2 * NONCE_CHARS;
+/// What a 63-character DNS label leaves for the name and user.
+const PREFIX_CHARS: usize = 63 - 1 - SUFFIX_CHARS;
+const NAME_CHARS: usize = 40;
+/// The longest GitHub username.
+const USER_CHARS: usize = 39;
 
 struct Route {
     owner: u64,
@@ -82,8 +87,14 @@ impl Publishers {
 
     /// Reserve a hostname. A label Kumo issued earlier is returned to its
     /// publisher unless another live session holds it.
-    async fn register(&self, name: &str, domain: &str, token: &Token) -> Result<Registration<'_>> {
-        let issued = issued_prefix(name, token);
+    async fn register(
+        &self,
+        name: &str,
+        user: Option<&str>,
+        domain: &str,
+        token: &Token,
+    ) -> Result<Registration<'_>> {
+        let issued = issued_prefix(name, token).filter(|prefix| has_user(prefix, user));
         if issued.is_some() {
             let hostname = format!("{name}.{domain}");
             if let Some(registration) = self.claim(&hostname, None) {
@@ -98,7 +109,7 @@ impl Publishers {
                 }
             }
         }
-        let prefix = issued.map_or_else(|| name_prefix(name), str::to_owned);
+        let prefix = issued.map_or_else(|| name_prefix(name, user), str::to_owned);
         for _ in 0..16 {
             let mut random = [0; 4];
             getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("random source failed"))?;
@@ -178,7 +189,8 @@ fn issued_prefix<'a>(name: &'a str, token: &Token) -> Option<&'a str> {
     let (prefix, suffix) = name.rsplit_once('-')?;
     if suffix.len() != SUFFIX_CHARS
         || !suffix.bytes().all(|byte| ALPHABET.contains(&byte))
-        || prefix != name_prefix(prefix)
+        || prefix.is_empty()
+        || prefix != slug(prefix, PREFIX_CHARS)
     {
         return None;
     }
@@ -186,55 +198,67 @@ fn issued_prefix<'a>(name: &'a str, token: &Token) -> Option<&'a str> {
     bool::from(expected.as_bytes().ct_eq(suffix.as_bytes())).then_some(prefix)
 }
 
-fn name_prefix(name: &str) -> String {
-    let mut prefix = String::with_capacity(40);
+/// Whether an issued prefix carries the publisher's current user.
+fn has_user(prefix: &str, user: Option<&str>) -> bool {
+    user.is_none_or(|user| {
+        prefix
+            .strip_suffix(user)
+            .is_some_and(|name| name.ends_with('-'))
+    })
+}
+
+/// Lowercase letters and digits, with a hyphen for each run of anything else.
+fn slug(name: &str, max: usize) -> String {
+    let mut slug = String::with_capacity(max);
     let mut separator = false;
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() {
-            if separator && !prefix.is_empty() && prefix.len() < 40 {
-                prefix.push('-');
+            if separator && !slug.is_empty() && slug.len() < max {
+                slug.push('-');
             }
-            if prefix.len() == 40 {
+            if slug.len() == max {
                 break;
             }
-            prefix.push(byte.to_ascii_lowercase() as char);
+            slug.push(byte.to_ascii_lowercase() as char);
             separator = false;
         } else {
             separator = true;
         }
     }
-    prefix.truncate(prefix.trim_end_matches('-').len());
-    if prefix.is_empty() {
-        "app".into()
-    } else {
-        prefix
-    }
+    slug.truncate(slug.trim_end_matches('-').len());
+    slug
 }
 
-/// The parent domain for a publisher's shares, or the reason to refuse it.
-/// `users` are the names the TLS certificate covers.
-fn publisher_domain(
-    user: Option<&str>,
-    users: &[String],
-    domain: &str,
-) -> std::result::Result<String, String> {
-    let Some(user) = user else {
-        return Ok(domain.to_owned());
-    };
-    let user = user_label(user).ok_or("KUMO_USER is not a valid GitHub username")?;
-    if !users.contains(&user) {
-        return Err(format!(
-            "the server's TLS certificate does not cover *.{user}.{domain}"
-        ));
+/// `NAME` or `NAME-USER`. A long user shortens the name, never the reverse.
+fn name_prefix(name: &str, user: Option<&str>) -> String {
+    let max = user.map_or(NAME_CHARS, |user| {
+        NAME_CHARS.min(PREFIX_CHARS - 1 - user.len())
+    });
+    let mut prefix = slug(name, max);
+    if prefix.is_empty() {
+        prefix.push_str("app");
     }
-    Ok(format!("{user}.{domain}"))
+    if let Some(user) = user {
+        prefix.push('-');
+        prefix.push_str(user);
+    }
+    prefix
+}
+
+/// The part of a share label that names a GitHub user. Enterprise-managed
+/// usernames contain an underscore, which becomes a hyphen.
+pub fn user_label(user: &str) -> Option<String> {
+    let valid = user.len() <= USER_CHARS
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    Some(slug(user, USER_CHARS)).filter(|label| valid && !label.is_empty())
 }
 
 pub async fn accept(
     mut tls: TlsStream<TcpStream>,
     config: &Config,
     token: &Token,
-    users: &[String],
     publishers: &Publishers,
     ip_slot: IpSlot,
     stop: &CancellationToken,
@@ -247,17 +271,21 @@ pub async fn accept(
     let Msg::Hello(hello) = msg else {
         return Err(invalid_frame().into());
     };
-    let domain = if hello.protocol != proto::PROTOCOL {
-        Err("unsupported protocol version".into())
-    } else if let Some(user) = token.login(hello.token) {
-        publisher_domain(user, users, &config.share_domain)
+    let user = if hello.protocol != proto::PROTOCOL {
+        Err("unsupported protocol version")
     } else {
-        Err("authentication failed".into())
+        match token.login(hello.token) {
+            Some(Some(user)) => user_label(user)
+                .map(Some)
+                .ok_or("KUMO_USER is not a valid GitHub username"),
+            Some(None) => Ok(None),
+            None => Err("authentication failed"),
+        }
     };
-    let domain = match domain {
-        Ok(domain) => domain,
+    let user = match user {
+        Ok(user) => user,
         Err(reason) => {
-            send(&mut tls, Msg::Refused(&reason)).await?;
+            send(&mut tls, Msg::Refused(reason)).await?;
             let _ = timeout(Duration::from_secs(1), tls.shutdown()).await;
             tracing::debug!("publisher refused");
             return Ok(());
@@ -268,7 +296,7 @@ pub async fn accept(
     // Reclaim a hostname first, since evicting its stale session frees a permit.
     let registration = tokio::select! {
         _ = stop.cancelled() => return Ok(()),
-        result = publishers.register(hello.name, &domain, token) => result?,
+        result = publishers.register(hello.name, user.as_deref(), &config.share_domain, token) => result?,
     };
     let Ok(Ok(_permit)) = timeout(CAPACITY_WAIT, publishers.limit.acquire()).await else {
         return Ok(());
@@ -424,22 +452,65 @@ mod tests {
 
     #[test]
     fn name_hint_is_a_bounded_dns_prefix() {
-        assert_eq!(name_prefix(" - Foo::bar.42-"), "foo-bar-42");
-        assert_eq!(name_prefix("☁️"), "app");
+        assert_eq!(name_prefix(" - Foo::bar.42-", None), "foo-bar-42");
+        assert_eq!(name_prefix("☁️", None), "app");
         assert_eq!(
-            name_prefix(&format!("{}--x", "a".repeat(39))),
+            name_prefix(&format!("{}--x", "a".repeat(39)), None),
             "a".repeat(39)
         );
     }
 
     #[test]
-    fn users_need_a_certificate_wildcard() {
-        let users = ["ada".to_owned()];
-        let domain = |user| publisher_domain(user, &users, "s.test");
-        assert_eq!(domain(None).unwrap(), "s.test");
-        assert_eq!(domain(Some("Ada")).unwrap(), "ada.s.test");
-        assert!(domain(Some("")).is_err());
-        assert!(domain(Some("bob")).unwrap_err().contains("*.bob.s.test"));
+    fn user_follows_the_name_within_one_label() {
+        assert_eq!(name_prefix("Admin app", Some("ada")), "admin-app-ada");
+        assert_eq!(name_prefix("", Some("ada")), "app-ada");
+        for length in [1, 9, 10, 39] {
+            let user = "u".repeat(length);
+            let prefix = name_prefix(&"a".repeat(60), Some(&user));
+            assert!(prefix.ends_with(&format!("a-{user}")));
+            assert!(prefix.len() + 1 + SUFFIX_CHARS <= 63);
+        }
+    }
+
+    #[test]
+    fn github_usernames_become_label_parts() {
+        assert_eq!(user_label("Ada-L").as_deref(), Some("ada-l"));
+        assert_eq!(user_label("ada_corp").as_deref(), Some("ada-corp"));
+        let long = "a".repeat(40);
+        for user in ["", "-", "a.b", "a b", "adá", &long] {
+            assert_eq!(user_label(user), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn issued_labels_keep_their_user() {
+        let token = Token([b'a'; 64]);
+        let publishers = Publishers::new(4, 4, 4);
+        let register = |name: String, user: &'static str| {
+            let (publishers, token) = (&publishers, &token);
+            async move {
+                let issued = publishers.register(&name, Some(user), "s.test", token);
+                issued.await.unwrap()
+            }
+        };
+        // The longest name and user still fit a label that can be reclaimed.
+        let user = "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu";
+        let first = register("a".repeat(60), user).await;
+        let hostname = first.hostname.clone();
+        let label = hostname.strip_suffix(".s.test").unwrap().to_owned();
+        assert_eq!(label.len(), 63);
+        // A live label yields a sibling that names the user once.
+        let sibling = register(label.clone(), user).await;
+        assert_eq!(sibling.hostname.matches(user).count(), 1);
+        drop(first);
+        // Another user gets a label of their own.
+        assert!(
+            register(label.clone(), "bob")
+                .await
+                .hostname
+                .contains("-bob-")
+        );
+        assert_eq!(register(label, user).await.hostname, hostname);
     }
 
     #[tokio::test]
@@ -448,7 +519,12 @@ mod tests {
         let publishers = Publishers::new(4, 4, 4);
         let register = |name: String| {
             let (publishers, token) = (&publishers, &token);
-            async move { publishers.register(&name, "s.test", token).await.unwrap() }
+            async move {
+                publishers
+                    .register(&name, None, "s.test", token)
+                    .await
+                    .unwrap()
+            }
         };
         let first = register("a-b".into()).await;
         let hostname = first.hostname.clone();
