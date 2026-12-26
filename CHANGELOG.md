@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-26)
 
 - Accept stock Kiri Share publishers with TLS ALPN, a self-managed token, and the account status API.
 - Issue ephemeral wildcard HTTPS URLs with five independent shares verified using the same token.
