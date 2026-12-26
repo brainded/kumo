@@ -32,7 +32,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-For a native installation, build with `cargo build --locked --release` and run `kumo serve --config kumo.toml`. Every TOML setting has a same-named uppercase `KUMO_` environment override. For example, `max_sessions` maps to `KUMO_MAX_SESSIONS`.
+For a native installation, build with `cargo build --locked --release` and run `kumo serve --config kumo.toml`. Every TOML setting has a same-named uppercase `KUMO_` environment override. For example, `max_sessions` maps to `KUMO_MAX_SESSIONS`. The variables in `.env.example` configure Docker Compose instead.
 
 ## Publish a local app
 

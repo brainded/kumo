@@ -47,6 +47,8 @@ const MAX_NAME: usize = 256;
 const MAX_RETURN_PATH: usize = 4096;
 const MAX_FORM: usize = 16 * 1024;
 const FORM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How far the clock may step back before unlock cookies stop working.
+const CLOCK_SKEW: u64 = 60;
 
 /// The share a visitor asked for.
 pub struct Site<'a> {
@@ -88,7 +90,21 @@ pub async fn answer(req: Request<Incoming>, site: &Site<'_>) -> Response<Body> {
     );
     let body = match body.await {
         Ok(Ok(body)) => body.to_bytes(),
-        _ => Bytes::new(),
+        // The passcode form comes back when its fields are missing.
+        _ if unlocking => Bytes::new(),
+        // A form that never arrived in full is not the visitor's answer.
+        failed => {
+            let status = if failed.is_err() {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return body_response(
+                status,
+                "text/plain; charset=utf-8",
+                "The form could not be read. Go back and try again.\n",
+            );
+        }
     };
     let return_path = field(&body, "next").unwrap_or_default();
     let return_path = safe_return_path(&return_path);
@@ -293,8 +309,8 @@ fn open(sealed: &[u8], hostname: &str, token: &Token, now: u64) -> Option<String
         )
         .ok()?;
     let (issued, credentials) = plain.split_first_chunk::<8>()?;
-    let age = Duration::from_secs(now.saturating_sub(u64::from_be_bytes(*issued)));
-    if age >= LIFETIME {
+    let issued = u64::from_be_bytes(*issued);
+    if issued > now.saturating_add(CLOCK_SKEW) || now.saturating_sub(issued) >= LIFETIME.as_secs() {
         return None;
     }
     String::from_utf8(credentials.to_vec()).ok()
@@ -541,6 +557,9 @@ mod tests {
         assert_eq!(open_at("other.share.example.net", &token, 1005), None);
         assert_eq!(open_at(HOST, &Token([b'b'; 64]), 1005), None);
         assert_eq!(open_at(HOST, &token, 1000 + LIFETIME.as_secs()), None);
+        // A clock that was corrected backwards must not extend the lifetime.
+        assert!(open_at(HOST, &token, 1000 - CLOCK_SKEW).is_some());
+        assert_eq!(open_at(HOST, &token, 999 - CLOCK_SKEW), None);
         for damaged in ["", "AAAA", "not base64!", &sealed[1..]] {
             assert_eq!(open(damaged.as_bytes(), HOST, &token, 1005), None);
         }

@@ -17,3 +17,6 @@
 - Add an optional `abuse_contact` setting for "Report abuse" links.
 - Add a walkthrough for running Kumo on Vultr and sharing local containers.
 - Document using Kumo from the Kiri app and every terminal, and updating with a way back.
+- Count refused connections and requests by reason in `/metrics` and in a log summary each minute.
+- Name the setting and the reason in configuration errors, and warn when every local user can read the token or key file.
+- Reject a notice form that never arrives in full, and unlock cookies dated in the future.

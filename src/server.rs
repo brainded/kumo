@@ -14,7 +14,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::JoinSet,
-    time::timeout,
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
@@ -23,11 +23,14 @@ use x509_cert::{Certificate, der::Decode};
 use crate::{
     config::{Config, Token, read_file, under_domain},
     http,
+    metrics::Refusal,
     session::{self, Publishers},
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Refusals are logged as one summary, so a flood cannot fill the log.
+const REFUSAL_REPORT: Duration = Duration::from_secs(60);
 
 struct TlsConfigs {
     http: Arc<ServerConfig>,
@@ -165,9 +168,9 @@ impl State {
         };
         let (tls, route) = if edge && offered(kiri_share_proto::ALPN) {
             (self.tls.read().unwrap().publisher.clone(), Route::Publisher)
-        } else if edge && offered(b"http/1.1")
-            || under_domain(&hostname, &self.config.share_domain)
-                && (offered(b"http/1.1") || client.alpn().is_none())
+        } else if (edge && offered(b"http/1.1"))
+            || (under_domain(&hostname, &self.config.share_domain)
+                && (offered(b"http/1.1") || client.alpn().is_none()))
         {
             (
                 self.tls.read().unwrap().http.clone(),
@@ -197,6 +200,7 @@ impl State {
             accepted = timeout(HANDSHAKE_TIMEOUT, self.handshake(socket)) => accepted,
         };
         let Ok(Ok((tls, route))) = accepted else {
+            self.publishers.refusals.record(Refusal::Tls);
             tracing::debug!("TLS connection refused");
             return;
         };
@@ -217,6 +221,7 @@ impl State {
             Route::Http { hostname, edge } => {
                 let _ip_slot = ip_slot;
                 let Ok(_permit) = self.http_connections.try_acquire() else {
+                    self.publishers.refusals.record(Refusal::HttpLimit);
                     tracing::debug!("HTTP connection capacity exhausted");
                     return;
                 };
@@ -229,8 +234,8 @@ impl State {
                     abuse_contact: self.config.abuse_contact.as_deref(),
                     publishers: &self.publishers,
                     stop: &self.stop,
-                    active_connections: self.config.max_connections
-                        - self.connections.available_permits(),
+                    connections: &self.connections,
+                    max_connections: self.config.max_connections,
                     write_timeout: if edge {
                         HANDSHAKE_TIMEOUT
                     } else {
@@ -248,6 +253,16 @@ impl State {
 pub async fn serve(config: Config) -> Result<()> {
     let token = Token::load(&config.token_file)?;
     let tls = TlsConfigs::load(&config)?;
+    #[cfg(unix)]
+    for (setting, path) in [
+        ("token_file", &config.token_file),
+        ("key_file", &config.key_file),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)?.permissions().mode() & 0o004 != 0 {
+            tracing::warn!(setting, "secret file is readable by every local user");
+        }
+    }
     let mut reload = crate::ReloadSignal::new().context("install reload signal")?;
     let publisher_reserve = config.max_sessions.min(config.max_connections / 4);
     let listener = TcpListener::bind(config.listen)
@@ -273,12 +288,21 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut tasks = JoinSet::new();
     let shutdown = crate::shutdown_signal();
     tokio::pin!(shutdown);
+    let mut report = interval_at(Instant::now() + REFUSAL_REPORT, REFUSAL_REPORT);
+    report.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reported = Default::default();
+    let mut report_refusals = || {
+        if let Some(counts) = state.publishers.refusals.since(&mut reported) {
+            tracing::warn!(counts, "requests refused");
+        }
+    };
 
     tracing::info!(listen = %listener.local_addr()?, "listening");
     let result = loop {
         tokio::select! {
             result = &mut shutdown => break result,
             _ = reload.recv() => state.reload_tls(),
+            _ = report.tick() => report_refusals(),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if result.is_err() {
                     tracing::warn!("connection task failed");
@@ -298,10 +322,13 @@ pub async fn serve(config: Config) -> Result<()> {
                 };
                 let remote = remote.ip().to_canonical();
                 let Some(ip_slot) = state.addresses.acquire(remote) else {
+                    state.publishers.refusals.record(Refusal::AddressLimit);
                     tracing::debug!("address connection limit reached");
                     continue;
                 };
                 let Ok(permit) = state.connections.clone().try_acquire_owned() else {
+                    state.publishers.refusals.record(Refusal::ConnectionLimit);
+                    tracing::debug!("connection limit reached");
                     continue;
                 };
                 let state = state.clone();
@@ -323,6 +350,7 @@ pub async fn serve(config: Config) -> Result<()> {
     {
         tasks.shutdown().await;
     }
+    report_refusals();
     tracing::info!("shutdown complete");
     result.context("wait for shutdown signal")
 }

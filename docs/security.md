@@ -61,7 +61,7 @@ Send these HTTPS requests to the edge hostname. They are independent of paths wi
 | --- | --- | --- |
 | `GET /healthz` | None | TLS and edge HTTP handler are serving. |
 | `GET /readyz` | None | Edge listener is accepting work. |
-| `GET /metrics` | Publisher bearer token | Prometheus-format gauges for active connections, publisher sessions, visitor streams and monthly tunnel bytes. |
+| `GET /metrics` | Publisher bearer token | Prometheus-format gauges for active connections, publisher sessions, visitor streams and monthly tunnel bytes, and a counter of refusals by reason. |
 | `GET /v1/whoami` | Publisher bearer token | Stock Kiri account status and usage. |
 
-The byte gauge counts both directions of tunneled Data. It resets on restart and at the UTC month boundary. Logs are JSON on stderr. They contain lifecycle events and error categories. Only Kumo emits application logs, including when `RUST_LOG=kumo=debug` is enabled. The server has no request body or request header logging.
+The byte gauge counts both directions of tunneled Data. It resets on restart and at the UTC month boundary. Logs are JSON on stderr. They contain lifecycle events and error categories. When Kumo has turned anything away, it logs one `requests refused` summary a minute with a count for each reason, such as `tls=3 stream_limit=12`. Internet scanners cause a steady trickle of `tls` refusals. Kumo also warns at startup if every local user can read the token or key file. Only Kumo emits application logs, including when `RUST_LOG=kumo=debug` is enabled. The server has no request body or request header logging.
