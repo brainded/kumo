@@ -98,8 +98,24 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = String::from_utf8(read_file(path, 64 * 1024).context("read configuration")?)
             .map_err(|_| anyhow::anyhow!("configuration must be UTF-8"))?;
-        let mut table: toml::Table =
-            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid TOML configuration"))?;
+        let mut config = Self::parse(&raw, |key| env::var(key))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        config.cert_file = parent.join(&config.cert_file);
+        config.key_file = parent.join(&config.key_file);
+        config.token_file = parent.join(&config.token_file);
+        Ok(config)
+    }
+
+    /// Read the TOML settings, replacing any that have a `KUMO_` variable.
+    fn parse(raw: &str, var: impl Fn(&str) -> Result<String, env::VarError>) -> Result<Self> {
+        // The full error would quote the file, which may hold a misplaced secret.
+        let mut table: toml::Table = toml::from_str(raw).map_err(|err| {
+            let line = err
+                .span()
+                .and_then(|span| raw.get(..span.start))
+                .map_or(1, |before| before.matches('\n').count() + 1);
+            anyhow::anyhow!("invalid TOML on line {line}: {}", err.message())
+        })?;
         for field in [
             "listen",
             "edge_host",
@@ -117,7 +133,7 @@ impl Config {
             "stream_idle_secs",
         ] {
             let key = format!("KUMO_{}", field.to_ascii_uppercase());
-            match env::var(&key) {
+            match var(&key) {
                 Ok(value) => {
                     let value = match field {
                         "public_port"
@@ -139,13 +155,9 @@ impl Config {
         }
 
         let mut config: Self = table.try_into().map_err(|err: toml::de::Error| {
-            anyhow::anyhow!("invalid configuration field at {:?}", err.span())
+            anyhow::anyhow!("invalid configuration: {}", err.to_string().trim())
         })?;
         config.validate()?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        config.cert_file = parent.join(&config.cert_file);
-        config.key_file = parent.join(&config.key_file);
-        config.token_file = parent.join(&config.token_file);
         Ok(config)
     }
 
@@ -267,6 +279,67 @@ pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MINIMAL: &str = r#"
+edge_host = "Edge.example.net"
+share_domain = "share.example.net"
+cert_file = "cert.pem"
+key_file = "key.pem"
+token_file = "token"
+"#;
+
+    fn parse(raw: &str, vars: &[(&str, &str)]) -> Result<Config> {
+        Config::parse(raw, |key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+                .ok_or(env::VarError::NotPresent)
+        })
+    }
+
+    fn error(raw: &str, vars: &[(&str, &str)]) -> String {
+        format!("{:#}", parse(raw, vars).err().unwrap())
+    }
+
+    #[test]
+    fn environment_overrides_the_file_before_defaults_are_derived() {
+        let config = parse(MINIMAL, &[]).unwrap();
+        assert_eq!(config.edge_host, "edge.example.net");
+        assert_eq!(config.max_connections_per_ip, 256);
+        assert_eq!(config.max_streams_per_share, 256);
+
+        let raw = format!("{MINIMAL}max_connections = 64\n");
+        let vars = [
+            ("KUMO_MAX_CONNECTIONS", "80"),
+            ("KUMO_LISTEN", "127.0.0.1:8443"),
+        ];
+        let config = parse(&raw, &vars).unwrap();
+        assert_eq!(config.max_connections, 80);
+        assert_eq!(config.max_connections_per_ip, 10);
+        assert_eq!(config.listen.port(), 8443);
+    }
+
+    #[test]
+    fn configuration_errors_name_the_setting() {
+        for (key, value, setting) in [
+            ("KUMO_MAX_SESSIONS", "-1", "max_sessions"),
+            ("KUMO_MAX_SESSIONS", "0", "max_sessions"),
+            ("KUMO_MAX_SESSIONS", "many", "KUMO_MAX_SESSIONS"),
+            ("KUMO_PUBLIC_PORT", "65536", "public_port"),
+            ("KUMO_LISTEN", "localhost", "listen"),
+            ("KUMO_STREAM_IDLE_SECS", "0", "stream_idle_secs"),
+            ("KUMO_EDGE_HOST", "a.share.example.net", "edge_host"),
+        ] {
+            let error = error(MINIMAL, &[(key, value)]);
+            assert!(error.contains(setting), "{key}={value}: {error}");
+        }
+        assert!(error(&format!("{MINIMAL}max_conns = 1\n"), &[]).contains("max_conns"));
+        let syntax = error(&format!("{MINIMAL}token = s3cret\n"), &[]);
+        assert!(
+            syntax.contains("line 7") && !syntax.contains("s3cret"),
+            "{syntax}"
+        );
+    }
 
     #[test]
     fn route_domain_requires_one_dns_label() {

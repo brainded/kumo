@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use time::{Month, OffsetDateTime};
 
@@ -32,9 +35,71 @@ impl Usage {
     }
 }
 
+/// Why Kumo turned a connection, publisher or visitor away.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    Tls,
+    Login,
+    AddressLimit,
+    ConnectionLimit,
+    HttpLimit,
+    SessionLimit,
+    StreamLimit,
+}
+
+/// Labels in the order of `Refusal`.
+const REASONS: [&str; 7] = [
+    "tls",
+    "login",
+    "address_limit",
+    "connection_limit",
+    "http_limit",
+    "session_limit",
+    "stream_limit",
+];
+
+#[derive(Default)]
+pub struct Refusals([AtomicU64; REASONS.len()]);
+
+impl Refusals {
+    pub fn record(&self, refusal: Refusal) {
+        self.0[refusal as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn totals(&self) -> [(&'static str, u64); REASONS.len()] {
+        std::array::from_fn(|i| (REASONS[i], self.0[i].load(Ordering::Relaxed)))
+    }
+
+    /// Describe what was refused since `reported`, and bring it up to date.
+    pub fn since(&self, reported: &mut [u64; REASONS.len()]) -> Option<String> {
+        let mut counts = Vec::new();
+        for ((reason, total), reported) in self.totals().into_iter().zip(reported) {
+            if total > *reported {
+                counts.push(format!("{reason}={}", total - *reported));
+                *reported = total;
+            }
+        }
+        (!counts.is_empty()).then(|| counts.join(" "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusals_are_reported_once() {
+        let refusals = Refusals::default();
+        let mut reported = Default::default();
+        assert_eq!(refusals.since(&mut reported), None);
+        refusals.record(Refusal::Tls);
+        refusals.record(Refusal::StreamLimit);
+        refusals.record(Refusal::StreamLimit);
+        let counts = refusals.since(&mut reported);
+        assert_eq!(counts.as_deref(), Some("tls=1 stream_limit=2"));
+        assert_eq!(refusals.since(&mut reported), None);
+        assert_eq!(refusals.totals()[6], ("stream_limit", 2));
+    }
 
     #[test]
     fn byte_counter_rolls_over_at_utc_month_boundary() {

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
-    body::{Body as _, Incoming},
+    body::Incoming,
     client::conn::http1 as client,
     header::{
         AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
@@ -23,13 +23,14 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
+use tokio::{io::copy_bidirectional, net::TcpStream, sync::Semaphore, time::timeout};
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Token,
     http_io::{self, MAX_HEAD},
+    metrics::Refusal,
     session::{Publishers, user_label},
     tunnel::{OpenError, Tunnel},
     visitor::{self, Site, Visit},
@@ -50,7 +51,8 @@ pub struct RequestContext<'a> {
     pub abuse_contact: Option<&'a str>,
     pub publishers: &'a Publishers,
     pub stop: &'a CancellationToken,
-    pub active_connections: usize,
+    pub connections: &'a Semaphore,
+    pub max_connections: usize,
     pub write_timeout: Duration,
 }
 
@@ -91,25 +93,23 @@ pub async fn serve(tls: TlsStream<TcpStream>, context: RequestContext<'_>) -> an
     Ok(())
 }
 
+/// Whether the request names this share, and only this share, as its target.
+fn valid_target<B>(req: &Request<B>, hostname: &str, public_port: u16) -> bool {
+    single_header(req.headers(), HOST).is_some_and(|host| {
+        host.eq_ignore_ascii_case(hostname.as_bytes())
+            || host.eq_ignore_ascii_case(format!("{hostname}:{public_port}").as_bytes())
+    }) && req.uri().authority().is_none()
+        && req.uri().path().starts_with('/')
+        && req.method() != Method::CONNECT
+}
+
 async fn respond(
     mut req: Request<Incoming>,
     context: RequestContext<'_>,
     upgrade: &Mutex<Option<UpgradeRelay>>,
     visitor_done: &CancellationToken,
 ) -> Response<Body> {
-    let mut hosts = req.headers().get_all(HOST).iter();
-    let valid_host = hosts.next().is_some_and(|host| {
-        let expected_port = format!("{}:{}", context.hostname, context.public_port);
-        let host = host.as_bytes();
-        host.eq_ignore_ascii_case(context.hostname.as_bytes())
-            || host.eq_ignore_ascii_case(expected_port.as_bytes())
-    });
-    if !valid_host
-        || hosts.next().is_some()
-        || req.uri().authority().is_some()
-        || !req.uri().path().starts_with('/')
-        || req.method() == Method::CONNECT
-    {
+    if !valid_target(&req, context.hostname, context.public_port) {
         return response(StatusCode::BAD_REQUEST, json!({"error": "invalid request"}));
     }
 
@@ -173,6 +173,7 @@ async fn respond(
     let pipe = match tunnel.open(context.remote, visitor_done.clone()) {
         Ok(pipe) => pipe,
         Err(OpenError::Capacity) => {
+            context.publishers.refusals.record(Refusal::StreamLimit);
             return response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "visitor capacity exhausted"}),
@@ -299,7 +300,7 @@ fn websocket_headers(headers: &HeaderMap) -> bool {
             .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
 }
 
-fn websocket_accept(req: &Request<Incoming>) -> Option<String> {
+fn websocket_accept<B: hyper::body::Body>(req: &Request<B>) -> Option<String> {
     if req.method() != Method::GET
         || req.version() != Version::HTTP_11
         || !req.body().is_end_stream()
@@ -355,6 +356,47 @@ fn strip_hop_headers(headers: &mut HeaderMap) -> bool {
     true
 }
 
+fn metrics_text(context: &RequestContext<'_>, used: u64) -> String {
+    let publishers = context.publishers;
+    let mut text = String::new();
+    for (name, help, value) in [
+        (
+            "kumo_active_connections",
+            "Open connections, including TLS handshakes.",
+            (context.max_connections - context.connections.available_permits()) as u64,
+        ),
+        (
+            "kumo_active_sessions",
+            "Authenticated publisher sessions.",
+            publishers.active_sessions() as u64,
+        ),
+        (
+            "kumo_active_streams",
+            "Visitor streams across all shares.",
+            publishers.active_streams() as u64,
+        ),
+        (
+            "kumo_monthly_tunnel_bytes",
+            "Tunneled bytes in both directions this UTC month.",
+            used,
+        ),
+    ] {
+        text.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    }
+    text.push_str(
+        "# HELP kumo_refusals_total Connections and requests turned away since startup.\n\
+         # TYPE kumo_refusals_total counter\n",
+    );
+    for (reason, total) in publishers.refusals.totals() {
+        text.push_str(&format!(
+            "kumo_refusals_total{{reason=\"{reason}\"}} {total}\n"
+        ));
+    }
+    text
+}
+
 fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Body> {
     let path = req.uri().path_and_query().map(|p| p.as_str());
     if req.method() != Method::GET {
@@ -379,6 +421,7 @@ fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Bod
         .and_then(|(_, credential)| context.token.login(credential))
         .and_then(|user| user.map_or_else(|| Some("kumo".to_owned()), user_label));
     let Some(login) = login else {
+        context.publishers.refusals.record(Refusal::Login);
         return response(
             StatusCode::UNAUTHORIZED,
             json!({"error": "authentication failed"}),
@@ -387,12 +430,7 @@ fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Bod
     let publishers = context.publishers;
     let used = publishers.usage.current();
     if path == Some("/metrics") {
-        let metrics = format!(
-            "# TYPE kumo_active_connections gauge\nkumo_active_connections {}\n             # TYPE kumo_active_sessions gauge\nkumo_active_sessions {}\n             # TYPE kumo_active_streams gauge\nkumo_active_streams {}\n             # TYPE kumo_monthly_tunnel_bytes gauge\nkumo_monthly_tunnel_bytes {used}\n",
-            context.active_connections,
-            publishers.active_sessions(),
-            publishers.active_streams(),
-        );
+        let metrics = metrics_text(&context, used);
         return body_response(StatusCode::OK, "text/plain; version=0.0.4", metrics);
     }
     response(
@@ -432,4 +470,101 @@ pub fn body_response(
                 .boxed_unsync(),
         )
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHARE: &str = "demo.share.example.net";
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    #[test]
+    fn target_must_name_the_share_once() {
+        let valid = |method: &str, uri: &str, hosts: &[&str]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for host in hosts {
+                req = req.header(HOST, *host);
+            }
+            valid_target(&req.body(()).unwrap(), SHARE, 8443)
+        };
+        assert!(valid("GET", "/a?b", &[SHARE]));
+        assert!(valid("GET", "/", &["DEMO.share.example.net:8443"]));
+        for hosts in [
+            &[][..],
+            &[SHARE, SHARE],
+            &["share.example.net"],
+            &["demo.share.example.net:443"],
+            &["demo.share.example.net."],
+        ] {
+            assert!(!valid("GET", "/", hosts));
+        }
+        assert!(!valid("GET", "https://demo.share.example.net/", &[SHARE]));
+        assert!(!valid("OPTIONS", "*", &[SHARE]));
+        assert!(!valid("CONNECT", "demo.share.example.net:8443", &[SHARE]));
+    }
+
+    #[test]
+    fn hop_headers_are_stripped() {
+        let mut map = headers(&[
+            ("connection", "keep-alive, X-Private"),
+            ("connection", "upgrade"),
+            ("x-private", "1"),
+            ("keep-alive", "1"),
+            ("te", "trailers"),
+            ("transfer-encoding", "chunked"),
+            ("proxy-authorization", "x"),
+            ("upgrade", "websocket"),
+            ("x-kept", "1"),
+        ]);
+        assert!(strip_hop_headers(&mut map));
+        assert_eq!(map, headers(&[("x-kept", "1")]));
+        // Naming these would let a visitor remove what Kumo relies on.
+        for name in [
+            "Host",
+            "content-length",
+            "transfer-encoding",
+            "close, Authorization",
+            "not a name",
+        ] {
+            assert!(!strip_hop_headers(&mut headers(&[("connection", name)])));
+        }
+    }
+
+    #[test]
+    fn websocket_upgrades_are_validated() {
+        let request = |changed: &str, value: &str| {
+            let mut req = Request::builder().uri("/");
+            for (name, original) in [
+                ("connection", "keep-alive, Upgrade"),
+                ("upgrade", "WebSocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ] {
+                req = req.header(name, if name == changed { value } else { original });
+            }
+            req.body(Empty::<Bytes>::new()).unwrap()
+        };
+        // The example from RFC 6455, section 1.3.
+        let accept = websocket_accept(&request("", ""));
+        assert_eq!(accept.as_deref(), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        for (name, value) in [
+            ("connection", "keep-alive"),
+            ("upgrade", "h2c"),
+            ("sec-websocket-version", "8"),
+            ("sec-websocket-key", "c2hvcnQ="),
+        ] {
+            assert_eq!(websocket_accept(&request(name, value)), None);
+        }
+        let mut post = request("", "");
+        *post.method_mut() = Method::POST;
+        assert_eq!(websocket_accept(&post), None);
+    }
 }

@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
@@ -123,6 +124,7 @@ class Fixture:
                     process.terminate()
                 try:
                     _, stderr = process.communicate(timeout=8)
+                    self.logs = stderr.decode()
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.communicate()
@@ -615,6 +617,10 @@ def security(fixture):
         assert https(fixture, EDGE, "/metrics")[0] == 401
         assert https(fixture, EDGE, "/v1/whoami", headers=[("Authorization", "Bearer invalid")])[0] == 401
         metrics = https(fixture, EDGE, "/metrics", headers=auth)[2]
+        for line in metrics.decode().splitlines():
+            assert re.fullmatch(r'# (HELP|TYPE) kumo_\w+ .+|kumo_\w+({reason="\w+"})? \d+', line), line
+        assert b"kumo_active_connections 2\n" in metrics
+        assert b'kumo_refusals_total{reason="login"} 2\n' in metrics
         assert b"kumo_active_sessions 1\n" in metrics
         assert b"kumo_active_streams 0\n" in metrics
         assert b"kumo_monthly_tunnel_bytes 0\n" in metrics
@@ -667,6 +673,10 @@ def security(fixture):
             response.begin()
             assert response.status == 502
         eventually(lambda: https(fixture, host)[0] == 404)
+    messages = [json.loads(line)["fields"] for line in fixture.logs.splitlines()]
+    refused = next(fields for fields in messages if fields["message"] == "requests refused")
+    assert refused["counts"] == "tls=4 login=2", refused
+    assert any(fields.get("error") == "invalid publisher frame" for fields in messages)
     print("Defensive loopback checks: Host, framing, ALPN, usage, Reset, invalid credit, and route cleanup passed")
 
 
@@ -977,6 +987,7 @@ def visitor_pages(fixture):
         for passcode in ("", "p" * 1025, "p" * 20000):
             status, _, cookie = unlock(passcode)
             assert (status, cookie) == (401, "")
+        assert submit(fixture, host, "continue", "p" * 20000)[::2] == (400, "")
         for form in ("unlock", "continue"):
             status, headers, _ = https(fixture, host, f"/.kumo/{form}")
             assert (status, headers["Location"]) == (303, "/")
@@ -1037,10 +1048,13 @@ def stock_visitor_pages(fixture, kiri):
 
 
 def deadlines(fixture):
-    with fixture.server(), dial(fixture) as publisher, dial(fixture, EDGE, "http/1.1") as partial:
+    host = f"demo.{DOMAIN}"
+    with (fixture.server(), dial(fixture) as publisher, dial(fixture, EDGE, "http/1.1") as partial,
+          dial(fixture, host, "http/1.1") as form):
         with socket.create_connection(("127.0.0.1", fixture.port), timeout=5) as raw:
             partial.sendall(b"GET /healthz HTTP/1.1\r\n")
-            for sock in (publisher, raw, partial):
+            form.sendall(f"POST /.kumo/continue HTTP/1.1\r\nHost: {host}\r\nContent-Length: 9\r\n\r\n".encode())
+            for sock in (publisher, raw, partial, form):
                 sock.settimeout(14)
             started = time.monotonic()
             for sock in (publisher, raw):
@@ -1053,7 +1067,10 @@ def deadlines(fixture):
             reply = http.client.HTTPResponse(partial)
             reply.begin()
             assert reply.status == 408
-    print("Loopback deadlines: TLS, publisher Hello, and HTTP head timeouts passed")
+            reply = http.client.HTTPResponse(form)
+            reply.begin()
+            assert (reply.status, reply.getheader("Set-Cookie")) == (408, None)
+    print("Loopback deadlines: TLS, publisher Hello, HTTP head, and notice form timeouts passed")
 
 
 def rotation(fixture):

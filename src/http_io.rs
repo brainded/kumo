@@ -179,3 +179,81 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for HttpIo<I> {
         self.poll_stall(cx, AsyncWrite::poll_shutdown)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(headers: &str) -> Result<(), StatusCode> {
+        check_head(format!("POST / HTTP/1.1\r\n{headers}\r\n").as_bytes())
+    }
+
+    #[test]
+    fn ambiguous_heads_are_rejected() {
+        for headers in [
+            "Host: a\r\n",
+            "Host: a\r\nContent-Length: 5\r\n",
+            "Host: a\r\nTransfer-Encoding: Chunked\r\n",
+        ] {
+            assert_eq!(check(headers), Ok(()), "{headers}");
+        }
+        for headers in [
+            "",
+            "Host: a\r\nhost: a\r\n",
+            "Host: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n",
+            "Host: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "Host: a\r\nContent-Length:\r\n",
+            "Host: a\r\nContent-Length: +5\r\n",
+            "Host: a\r\nContent-Length: 5, 5\r\n",
+            "Host: a\r\nContent-Length: 18446744073709551616\r\n",
+            "Host: a\r\nTransfer-Encoding: gzip, chunked\r\n",
+            "Host: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            "Host: a\r\nContent-Length : 5\r\n",
+            "Host: a\r\n folded: 1\r\n",
+        ] {
+            assert_eq!(check(headers), Err(StatusCode::BAD_REQUEST), "{headers}");
+        }
+        let old = b"POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(check_head(old), Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn header_count_is_limited() {
+        assert_eq!(
+            check(&format!("Host: a\r\n{}", "x: 1\r\n".repeat(99))),
+            Ok(())
+        );
+        let excess = check(&format!("Host: a\r\n{}", "x: 1\r\n".repeat(100)));
+        assert_eq!(excess, Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn head_is_read_up_to_its_limit() {
+        let padded = |size: usize| {
+            let start = "GET / HTTP/1.1\r\nHost: a\r\nx: ";
+            format!("{start}{}\r\n\r\n", "a".repeat(size - start.len() - 4))
+        };
+        let largest = padded(MAX_HEAD);
+        let read = read_head(&mut largest.as_bytes()).await.unwrap();
+        assert_eq!(read.unwrap(), largest.as_bytes());
+        let read = read_head(&mut padded(MAX_HEAD + 1).as_bytes()).await;
+        assert_eq!(
+            read.unwrap(),
+            Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        );
+        let cut = read_head(&mut &b"GET / HTTP/1.1\r\n"[..]).await;
+        assert_eq!(cut.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_split_head_is_replayed_with_the_body_that_followed() {
+        let (mut visitor, server) = tokio::io::duplex(1);
+        let sent = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody";
+        let writer = tokio::spawn(async move { visitor.write_all(sent).await });
+        let accepted = accept(server, Duration::from_secs(1)).await.unwrap();
+        let mut received = Vec::new();
+        accepted.unwrap().read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap().unwrap();
+        assert_eq!(received, sent);
+    }
+}

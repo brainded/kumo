@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{Config, Token},
-    metrics::Usage,
+    metrics::{Refusal, Refusals, Usage},
     protocol::{FrameReader, invalid_frame, send, send_encoded},
     server::IpSlot,
     tunnel::{Outbound, Tunnel, WireStream},
@@ -54,6 +54,7 @@ pub struct Publishers {
     limit: Semaphore,
     streams: Arc<Semaphore>,
     pub usage: Arc<Usage>,
+    pub refusals: Refusals,
     max_sessions: usize,
     max_streams: usize,
     share_streams: usize,
@@ -67,6 +68,7 @@ impl Publishers {
             limit: Semaphore::new(limit),
             streams: Arc::new(Semaphore::new(streams)),
             usage: Arc::new(Usage::default()),
+            refusals: Refusals::default(),
             max_sessions: limit,
             max_streams: streams,
             share_streams,
@@ -153,8 +155,12 @@ struct Registration<'a> {
 impl Registration<'_> {
     fn publish(&self, tunnel: Arc<Tunnel>) {
         let mut names = self.publishers.names.lock().unwrap();
-        // Unpublished routes are never taken over.
-        names.get_mut(&self.hostname).unwrap().tunnel = Some(tunnel);
+        // Unpublished routes are never taken over, so this replaces our own.
+        let route = Route {
+            owner: self.owner,
+            tunnel: Some(tunnel),
+        };
+        names.insert(self.hostname.clone(), route);
     }
 }
 
@@ -285,6 +291,7 @@ pub async fn accept(
     let user = match user {
         Ok(user) => user,
         Err(reason) => {
+            publishers.refusals.record(Refusal::Login);
             send(&mut tls, Msg::Refused(reason)).await?;
             let _ = timeout(Duration::from_secs(1), tls.shutdown()).await;
             tracing::debug!("publisher refused");
@@ -299,6 +306,7 @@ pub async fn accept(
         result = publishers.register(hello.name, user.as_deref(), &config.share_domain, token) => result?,
     };
     let Ok(Ok(_permit)) = timeout(CAPACITY_WAIT, publishers.limit.acquire()).await else {
+        publishers.refusals.record(Refusal::SessionLimit);
         return Ok(());
     };
 
@@ -330,7 +338,10 @@ pub async fn accept(
     registration.publish(tunnel.clone());
     tracing::info!("publisher connected");
     let result = run(tls, frames, &tunnel, outgoing, stop).await;
-    tracing::info!("publisher disconnected");
+    match &result {
+        Ok(()) => tracing::info!("publisher disconnected"),
+        Err(err) => tracing::warn!(error = %err, "publisher disconnected"),
+    }
     result
 }
 
