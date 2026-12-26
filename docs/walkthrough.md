@@ -311,7 +311,7 @@ docker tag kumo:previous kumo:local
 docker compose up -d --no-build
 ```
 
-This restores the program, not the source files or `kumo.toml`. Remove any setting you added for the new version first, because an older Kumo refuses to start with settings it does not know.
+This restores the program, not the source files or `kumo.toml`. Remove any setting you added for the new version first, because an older Kumo refuses to start with settings it does not know. If that version is too old to accept usernames, also unset `KUMO_USER` and restart your shares, because it refuses the combined credential.
 
 ### Remove the server
 
