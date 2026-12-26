@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use x509_cert::{Certificate, der::Decode};
 
 use crate::{
-    config::{Config, Token, read_file, under_domain},
+    config::{Config, Token, read_file, under_domain, user_label},
     http,
     session::{self, Publishers},
 };
@@ -32,17 +32,20 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 struct TlsConfigs {
     http: Arc<ServerConfig>,
     publisher: Arc<ServerConfig>,
+    /// Users whose nested wildcard the certificate covers.
+    users: Vec<String>,
 }
 
 impl TlsConfigs {
     fn load(config: &Config) -> Result<Self> {
-        let mut http = tls_config(config)?;
+        let (mut http, users) = tls_config(config)?;
         let mut publisher = http.clone();
         http.alpn_protocols = vec![b"http/1.1".to_vec()];
         publisher.alpn_protocols = vec![kiri_share_proto::ALPN.to_vec()];
         Ok(Self {
             http: Arc::new(http),
             publisher: Arc::new(publisher),
+            users,
         })
     }
 }
@@ -90,7 +93,7 @@ impl Drop for IpSlot {
     }
 }
 
-fn tls_config(config: &Config) -> Result<ServerConfig> {
+fn tls_config(config: &Config) -> Result<(ServerConfig, Vec<String>)> {
     let cert_pem = read_file(&config.cert_file, 2 * 1024 * 1024).context("read TLS chain")?;
     let key_pem =
         zeroize::Zeroizing::new(read_file(&config.key_file, 128 * 1024).context("read TLS key")?);
@@ -109,6 +112,10 @@ fn tls_config(config: &Config) -> Result<ServerConfig> {
             .any(|name| name.eq_ignore_ascii_case(&wildcard)),
         "TLS certificate is missing the share_domain wildcard"
     );
+    let users = cert
+        .valid_dns_names()
+        .filter_map(|name| user_wildcard(name, &config.share_domain))
+        .collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     for der in &certs {
         let cert = Certificate::from_der(der).context("parse certificate in TLS chain")?;
@@ -129,7 +136,16 @@ fn tls_config(config: &Config) -> Result<ServerConfig> {
     // The two ALPN routes use distinct configurations and no ticket resumption.
     tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     tls.send_tls13_tickets = 0;
-    Ok(tls)
+    Ok((tls, users))
+}
+
+/// The user in a certificate name of the form `*.USER.DOMAIN`.
+fn user_wildcard(name: &str, domain: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let parent = name.strip_prefix("*.")?;
+    let user = parent.strip_suffix(domain)?.strip_suffix('.')?;
+    // Leave room for generated names, as for share_domain itself.
+    (parent.len() <= 199).then(|| user_label(user))?
 }
 
 struct State {
@@ -202,10 +218,12 @@ impl State {
         };
         match route {
             Route::Publisher => {
+                let users = self.tls.read().unwrap().users.clone();
                 let session = session::accept(
                     tls,
                     &self.config,
                     &self.token,
+                    &users,
                     &self.publishers,
                     ip_slot,
                     &self.stop,
@@ -330,6 +348,21 @@ pub async fn serve(config: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_wildcards_name_users() {
+        let user = |name| user_wildcard(name, "s.test");
+        assert_eq!(user("*.Ada.S.test").as_deref(), Some("ada"));
+        for name in [
+            "*.s.test",
+            "ada.s.test",
+            "*.a.b.s.test",
+            "*.adas.test",
+            "*.x.test",
+        ] {
+            assert_eq!(user(name), None);
+        }
+    }
 
     #[test]
     fn address_limit_groups_ipv6_networks_and_releases_slots() {

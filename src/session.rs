@@ -21,7 +21,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{Config, Token},
+    config::{Config, Token, user_label},
     metrics::Usage,
     protocol::{FrameReader, invalid_frame, send, send_encoded},
     server::IpSlot,
@@ -211,10 +211,30 @@ fn name_prefix(name: &str) -> String {
     }
 }
 
+/// The parent domain for a publisher's shares, or the reason to refuse it.
+/// `users` are the names the TLS certificate covers.
+fn publisher_domain(
+    user: Option<&str>,
+    users: &[String],
+    domain: &str,
+) -> std::result::Result<String, String> {
+    let Some(user) = user else {
+        return Ok(domain.to_owned());
+    };
+    let user = user_label(user).ok_or("KUMO_USER is not a valid GitHub username")?;
+    if !users.contains(&user) {
+        return Err(format!(
+            "the server's TLS certificate does not cover *.{user}.{domain}"
+        ));
+    }
+    Ok(format!("{user}.{domain}"))
+}
+
 pub async fn accept(
     mut tls: TlsStream<TcpStream>,
     config: &Config,
     token: &Token,
+    users: &[String],
     publishers: &Publishers,
     ip_slot: IpSlot,
     stop: &CancellationToken,
@@ -227,25 +247,28 @@ pub async fn accept(
     let Msg::Hello(hello) = msg else {
         return Err(invalid_frame().into());
     };
-    let refusal = if hello.protocol != proto::PROTOCOL {
-        Some("unsupported protocol version")
-    } else if !token.matches(hello.token.as_bytes()) {
-        Some("authentication failed")
+    let domain = if hello.protocol != proto::PROTOCOL {
+        Err("unsupported protocol version".into())
+    } else if let Some(user) = token.login(hello.token) {
+        publisher_domain(user, users, &config.share_domain)
     } else {
-        None
+        Err("authentication failed".into())
     };
-    if let Some(reason) = refusal {
-        send(&mut tls, Msg::Refused(reason)).await?;
-        let _ = timeout(Duration::from_secs(1), tls.shutdown()).await;
-        tracing::debug!("publisher refused");
-        return Ok(());
-    }
+    let domain = match domain {
+        Ok(domain) => domain,
+        Err(reason) => {
+            send(&mut tls, Msg::Refused(&reason)).await?;
+            let _ = timeout(Duration::from_secs(1), tls.shutdown()).await;
+            tracing::debug!("publisher refused");
+            return Ok(());
+        }
+    };
     // Publishers count against max_sessions from here on. Many can share an address.
     drop(ip_slot);
     // Reclaim a hostname first, since evicting its stale session frees a permit.
     let registration = tokio::select! {
         _ = stop.cancelled() => return Ok(()),
-        result = publishers.register(hello.name, &config.share_domain, token) => result?,
+        result = publishers.register(hello.name, &domain, token) => result?,
     };
     let Ok(Ok(_permit)) = timeout(CAPACITY_WAIT, publishers.limit.acquire()).await else {
         return Ok(());
@@ -407,6 +430,16 @@ mod tests {
             name_prefix(&format!("{}--x", "a".repeat(39))),
             "a".repeat(39)
         );
+    }
+
+    #[test]
+    fn users_need_a_certificate_wildcard() {
+        let users = ["ada".to_owned()];
+        let domain = |user| publisher_domain(user, &users, "s.test");
+        assert_eq!(domain(None).unwrap(), "s.test");
+        assert_eq!(domain(Some("Ada")).unwrap(), "ada.s.test");
+        assert!(domain(Some("")).is_err());
+        assert!(domain(Some("bob")).unwrap_err().contains("*.bob.s.test"));
     }
 
     #[tokio::test]

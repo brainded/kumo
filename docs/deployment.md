@@ -86,6 +86,35 @@ kiri share 3000
 
 Open the live HTTPS URL printed by Kiri. Start additional shares in separate processes with the same token. Use `--name demo --no-reserve` for a preferred name, or `--auth reader:PASSCODE` to require credentials, which browsers enter on Kumo's [passcode form](security.md#visitor-pages). Set `abuse_contact` in `kumo.toml` to an email address or HTTPS page to add "Report abuse" links to the pages Kumo shows visitors. Each publisher process keeps its own share alive.
 
+## Usernames in URLs
+
+People who share one Kumo server can publish under their own name, as in `https://demo-g7k4p2fr6wm5.ada.share.example.net`. Kiri has no username setting, so the name travels in front of the token as `ada:TOKEN`.
+
+A wildcard covers a single level, so each person needs a DNS record and a certificate name. For a user `ada`:
+
+1. Add an A record for `*.ada.share.example.net` with the VPS address. `*.share.example.net` may appear to cover it, but stops doing so while a TXT record such as `_acme-challenge.ada.share.example.net` exists.
+2. Reissue the certificate with every name, old and new. Certbot asks for one TXT record per name.
+
+   ```sh
+   sudo certbot certonly --manual --preferred-challenges dns \
+     --cert-name kumo-edge \
+     -d edge.example.net -d '*.share.example.net' -d '*.ada.share.example.net'
+   ```
+
+3. Install the certificate and reload Kumo with SIGHUP, as above. Kumo reads the allowed usernames from the certificate, so there is no other setting and no restart.
+
+Each person then sets `KUMO_USER` to their GitHub username and puts it in front of the token. `KUMO_USER` is a convention for this command. Neither Kiri nor Kumo reads it.
+
+```sh
+export KUMO_USER=ada
+export KIRI_SHARE_TOKEN="${KUMO_USER:+${KUMO_USER}:}$(cat "$HOME/.config/kumo/token")"
+kiri share status
+```
+
+The status shows the username as the account. Without `KUMO_USER`, URLs stay directly under the share domain. Kumo lowercases the name and turns the underscore in an enterprise-managed GitHub username into a hyphen, so use that form in DNS and the certificate.
+
+Kumo does not verify the name. Anyone with the token can publish under any covered name. Usernames also appear in public certificate transparency logs.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -93,6 +122,8 @@ Open the live HTTPS URL printed by Kiri. Start additional shares in separate pro
 | Compose cannot start Kumo | Run `docker compose logs kumo`. Check that the three bind sources exist and the container can read the key and token. |
 | TLS fails before Kiri connects | Verify the edge address, DNS, certificate chain and time. A TLS-terminating reverse proxy may remove the publisher ALPN. For a private CA set `KIRI_SHARE_CA`. |
 | Status reports an invalid sign-in | Verify the protected token file and the `KIRI_SHARE_SERVER` and `KIRI_SHARE_CONFIG` overrides. Check whether the operator recently rotated the token. |
+| Kiri reports that the certificate does not cover `*.USER.` | Add that name to the certificate and reload. See [usernames in URLs](#usernames-in-urls). |
+| Status reports an invalid sign-in only with `KUMO_USER` set | Check that the name is a valid GitHub username and that the server is new enough to accept one. |
 | Live URL is unreachable | Verify wildcard DNS, the firewall and the wildcard SAN. The visitor must trust the same chain. |
 | Visitor gets 400, 404, 502 or 503 | A 400 indicates an invalid HTTP request or mismatched Host. A 404 indicates an inactive route, which browsers show as "This share is offline". A 502 indicates a local service or tunnel failure. A 503 indicates exhausted stream capacity for the share or the server. |
 | Visitors are disconnected during TLS under load | Check whether a proxy hides visitor addresses. If so, raise `max_connections_per_ip`. |

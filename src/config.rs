@@ -72,10 +72,21 @@ pub fn dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Whether `host` is a share name, `LABEL.DOMAIN` or `LABEL.USER.DOMAIN`.
 pub fn under_domain(host: &str, domain: &str) -> bool {
     host.strip_suffix(domain)
         .and_then(|prefix| prefix.strip_suffix('.'))
-        .is_some_and(dns_label)
+        .is_some_and(|prefix| match prefix.split_once('.') {
+            Some((label, user)) => dns_label(label) && dns_label(user),
+            None => dns_label(prefix),
+        })
+}
+
+/// The DNS label for a GitHub username. Enterprise-managed usernames contain
+/// an underscore, which hostnames cannot.
+pub fn user_label(user: &str) -> Option<String> {
+    let label = user.to_ascii_lowercase().replace('_', "-");
+    (label.len() <= 39 && dns_label(&label)).then_some(label)
 }
 
 fn valid_contact(contact: &str) -> bool {
@@ -214,11 +225,21 @@ impl Token {
         Ok(Self(value.as_bytes().try_into()?))
     }
 
-    pub fn matches(&self, value: &[u8]) -> bool {
+    fn matches(&self, value: &[u8]) -> bool {
         let Ok(value) = <&[u8; 64]>::try_from(value) else {
             return false;
         };
         bool::from(self.0.ct_eq(value))
+    }
+
+    /// Check a credential of the form `TOKEN` or `USER:TOKEN`, and return the
+    /// user it names. The user is a claim: every publisher has the same token.
+    pub fn login<'a>(&self, credential: &'a str) -> Option<Option<&'a str>> {
+        let (user, token) = match credential.rsplit_once(':') {
+            Some((user, token)) => (Some(user), token),
+            None => (None, credential),
+        };
+        self.matches(token.as_bytes()).then_some(user)
     }
 
     /// Authenticate the issued share label made of `prefix` and `nonce`.
@@ -259,12 +280,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_domain_requires_one_dns_label() {
-        assert!(under_domain("demo.share.example.net", "share.example.net"));
+    fn route_domain_allows_a_label_and_a_user() {
+        for host in ["demo.share.example.net", "demo.ada.share.example.net"] {
+            assert!(under_domain(host, "share.example.net"));
+        }
         for host in [
             "share.example.net",
             "notshare.example.net",
-            "a.b.share.example.net",
+            "a.b.c.share.example.net",
+            ".ada.share.example.net",
+            "demo..share.example.net",
             "-demo.share.example.net",
             "demo.share.example.net.invalid",
         ] {
@@ -292,6 +317,28 @@ mod tests {
             "a?cc=b@example.net",
         ] {
             assert!(!valid_contact(contact));
+        }
+    }
+
+    #[test]
+    fn github_usernames_become_dns_labels() {
+        assert_eq!(user_label("Ada-L").as_deref(), Some("ada-l"));
+        assert_eq!(user_label("ada_corp").as_deref(), Some("ada-corp"));
+        let long = "a".repeat(40);
+        for user in ["", "-ada", "ada-", "a.b", "a b", "adá", &long] {
+            assert_eq!(user_label(user), None);
+        }
+    }
+
+    #[test]
+    fn login_separates_the_user_from_the_token() {
+        let secret = "a".repeat(64);
+        let token = Token([b'a'; 64]);
+        assert_eq!(token.login(&secret), Some(None));
+        assert_eq!(token.login(&format!("ada:{secret}")), Some(Some("ada")));
+        assert_eq!(token.login(&format!(":{secret}")), Some(Some("")));
+        for credential in ["", "ada", "ada:", "ada:wrong", &format!("{secret}:ada")] {
+            assert_eq!(token.login(credential), None);
         }
     }
 

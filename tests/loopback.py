@@ -51,7 +51,7 @@ def certificates(root):
     )
     extension = root / "san.ext"
     extension.write_text(
-        f"subjectAltName = DNS:{EDGE},DNS:*.{DOMAIN}\nbasicConstraints = CA:FALSE\n"
+        f"subjectAltName = DNS:{EDGE},DNS:*.{DOMAIN},DNS:*.ada.{DOMAIN}\nbasicConstraints = CA:FALSE\n"
         "keyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n"
         "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n"
     )
@@ -218,7 +218,7 @@ def protocol(fixture):
     print("Simulated publisher: Refused, frame limit, fragmented Hello, Ping/Pong, and Goodbye passed")
 
 
-def kiri_environment(fixture):
+def kiri_environment(fixture, user=None):
     env = {key: val for key, val in os.environ.items() if not key.startswith("KIRI_")}
     env.update(
         HOME=str(fixture.root),
@@ -226,14 +226,14 @@ def kiri_environment(fixture):
         KIRI_SHARE_CONNECT=f"127.0.0.1:{fixture.port}",
         KIRI_SHARE_CA=str(fixture.root / "ca.pem"),
         KIRI_SHARE_CONFIG=str(fixture.root / "share.json"),
-        KIRI_SHARE_TOKEN=fixture.token,
+        KIRI_SHARE_TOKEN=f"{user}:{fixture.token}" if user else fixture.token,
     )
     return env
 
 
 @contextmanager
-def share_process(fixture, kiri, target, *flags, engine_socket=None):
-    env = kiri_environment(fixture)
+def share_process(fixture, kiri, target, *flags, engine_socket=None, user=None):
+    env = kiri_environment(fixture, user)
     if engine_socket is not None:
         env["KIRI_SOCKET"] = str(engine_socket)
     with subprocess.Popen(
@@ -733,6 +733,52 @@ def reclaim(fixture):
     print("Simulated publisher: issued names reclaimed, live names protected, stale sessions replaced")
 
 
+def users(fixture):
+    """A username sent with the token moves shares under the user's own domain."""
+    with fixture.server():
+        def refusal(user):
+            with dial(fixture) as tls:
+                tls.sendall(hello(f"{user}:{fixture.token}"))
+                kind, reason = receive(tls)
+                assert kind == 3, kind
+                return reason.decode()
+
+        assert f"*.bob.{DOMAIN}" in refusal("bob"), "uncovered user must be named"
+        assert "KUMO_USER" in refusal("") and "KUMO_USER" in refusal("a.b")
+        with dial(fixture) as tls:
+            tls.sendall(hello("ada:" + "0" * 64))
+            assert receive(tls) == (3, b"authentication failed")
+
+        for user, status in [("Ada", 200), ("", 401)]:
+            bearer = ("Authorization", f"Bearer {user}:{fixture.token}")
+            assert https(fixture, EDGE, "/v1/whoami", headers=[bearer])[0] == status
+    print("Loopback usernames: refusals and account status passed")
+
+
+def stock_users(fixture, kiri):
+    with socket.socket() as slot:
+        slot.bind(("127.0.0.1", 0))
+        listen = f"127.0.0.1:{slot.getsockname()[1]}"
+    with local_http("ada") as port, fixture.server(KUMO_LISTEN=listen) as first:
+        env = kiri_environment(fixture, "Ada")
+        result = subprocess.check_output([kiri, "share", "status", "--json"], env=env, timeout=8)
+        assert json.loads(result)["login"] == "ada"
+        flags = ("--name", "demo", "--no-reserve")
+        with share_process(fixture, kiri, port, *flags, user="Ada") as publisher:
+            host = urlsplit(next_url(publisher)).hostname
+            assert host.startswith("demo-") and host.endswith(f".ada.{DOMAIN}"), host
+            status, _, body = https(fixture, host)
+            assert (status, body) == (200, f"ada / {host}".encode())
+            # The same label without the user is a different, vacant share.
+            assert https(fixture, host.replace(".ada.", "."))[0] == 404
+            first.terminate()
+            assert first.wait(timeout=8) == 0
+            with fixture.server(KUMO_LISTEN=listen):
+                assert urlsplit(next_url(publisher)).hostname == host
+                assert https(fixture, host)[0] == 200
+    print("Stock Kiri usernames: nested URL served and kept after Kumo restarted")
+
+
 def departures(fixture):
     head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\n"
     with fixture.server(KUMO_MAX_STREAMS="1"), publish(fixture) as (publisher, host):
@@ -1063,6 +1109,7 @@ def main():
         half_close(fixture)
         security(fixture)
         reclaim(fixture)
+        users(fixture)
         departures(fixture)
         truncation(fixture)
         fairness(fixture)
@@ -1077,6 +1124,7 @@ def main():
             stock_reliability(fixture, args.kiri.resolve())
             stock_visitor_pages(fixture, args.kiri.resolve())
             stock_reconnect(fixture, args.kiri.resolve())
+            stock_users(fixture, args.kiri.resolve())
 
 
 if __name__ == "__main__":

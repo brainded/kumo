@@ -62,7 +62,7 @@ Select by TLS SNI and ALPN before reading application data.
 | --- | --- | --- |
 | Edge host | `kiri-share/1` | Accept a publisher handshake |
 | Edge host | `http/1.1` | Serve account and operational endpoints |
-| Single label under share domain | `http/1.1` or absent | Route to the live share |
+| Single label under share domain, or label and username | `http/1.1` or absent | Route to the live share |
 | Other combinations | Any | Reject |
 
 Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one HTTP Host matching SNI after allowing a bare hostname or its configured public HTTPS port. Reject missing, duplicate or conflicting authorities before forwarding. Unknown shares return 404, with an offline page for browser navigation. Kumo answers `/.kumo/unlock`, `/.kumo/continue` and its two font paths itself on every share. A visitor request for `/v1/whoami` goes to the shared application only.
@@ -71,9 +71,9 @@ Never negotiate HTTP/2 in v0.1. Match DNS names case-insensitively. Require one 
 
 Pin the upstream Rust `kiri-share-proto` crate at the revision below. Use its codec and constants. Do not rely on a sibling checkout or Kiri's private build keys.
 
-1. Require `Hello` within 10 seconds of TLS establishment. Check protocol 1 and compare the supplied token in constant time. Treat device, machine, host, target and client as untrusted metadata. Never dial the target from Kumo.
-2. Return `Refused` and close for unsupported versions or invalid tokens. On temporary capacity exhaustion close before Welcome so the client can retry. Never allocate a route before authentication.
-3. Lowercase the requested name, replace runs outside ASCII letters and digits with a hyphen, truncate to 40 characters and trim edge hyphens. Fall back to `app`. Append a hyphen and 12 lowercase base32 characters, made of a 30-bit random nonce and a 30-bit HMAC-SHA-256 tag over the prefix and nonce, keyed by the token. Claim the hostname atomically and retry collisions. A requested name with a valid tag was issued earlier, so return it unchanged when vacant. If a session holds it, ping that session and replace it after 5 seconds without a reply. Otherwise issue a new suffix for the same prefix. Any other name is a hint.
+1. Require `Hello` within 10 seconds of TLS establishment. Check protocol 1 and compare the supplied token in constant time. The credential is `TOKEN` or `USER:TOKEN`. Lowercase the user and replace underscores with hyphens. The result must be a DNS label of at most 39 characters. Treat device, machine, host, target and client as untrusted metadata. Never dial the target from Kumo.
+2. Return `Refused` and close for unsupported versions, invalid tokens, invalid usernames, or a user whose `*.USER.` wildcard under the share domain is not in the current certificate. On temporary capacity exhaustion close before Welcome so the client can retry. Never allocate a route before authentication.
+3. Lowercase the requested name, replace runs outside ASCII letters and digits with a hyphen, truncate to 40 characters and trim edge hyphens. Fall back to `app`. Append a hyphen and 12 lowercase base32 characters, made of a 30-bit random nonce and a 30-bit HMAC-SHA-256 tag over the prefix and nonce, keyed by the token. The hostname is that label under the share domain, or under `USER.` in the share domain. The username is an unverified claim. Claim the hostname atomically and retry collisions. A requested name with a valid tag was issued earlier, so return it unchanged when vacant. If a session holds it, ping that session and replace it after 5 seconds without a reply. Otherwise issue a new suffix for the same prefix. Any other name is a hint.
 4. Send `Welcome` with the public HTTPS URL and the fields below. Write it before publishing the route. Release the hostname on write failure. Skip optional build challenges and extra lanes even when offered.
 5. Send `Ping` every 30 seconds and echo peer pings with matching `Pong`. Close a session after 90 seconds without a valid reply. On shutdown stop admissions, send `Goodbye` with reconnect enabled and close sessions.
 6. On every exit remove only the departing session's own route, cancel its streams and release capacity. Kiri requests the last issued first label when it reconnects, which reclaims its URL. This also works after a restart with the same token, without stored state.
@@ -98,7 +98,7 @@ Use a maintained HTTP/1.1 parser. Bind each visitor connection to one route. For
 
 ## Account API
 
-Support `GET /v1/whoami` on the edge hostname with `Authorization: Bearer <token>`. Use HTTP/1.1, JSON, explicit Content-Length and Connection: close. Return 401 with a generic JSON error for failed authentication and 404 for unsupported routes.
+Support `GET /v1/whoami` on the edge hostname with `Authorization: Bearer <token>`. Use HTTP/1.1, JSON, explicit Content-Length and Connection: close. Return 401 with a generic JSON error for failed authentication and 404 for unsupported routes. Accept the same `USER:TOKEN` credential and return the normalized user as `login`, or `kumo` without one.
 
 Example 200 response at the start of a month:
 

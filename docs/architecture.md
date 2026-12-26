@@ -39,7 +39,7 @@ sequenceDiagram
     Note over K,E: Disconnect releases the route and every stream
 ```
 
-The TLS ClientHello determines the application protocol. Edge connections require an explicit publisher or HTTP/1.1 ALPN. Visitor connections accept HTTP/1.1 or no ALPN and must match a single label beneath the configured share domain. No request can move between hosts on an existing connection.
+The TLS ClientHello determines the application protocol. Edge connections require an explicit publisher or HTTP/1.1 ALPN. Visitor connections accept HTTP/1.1 or no ALPN and must match a single label beneath the configured share domain, or a label and a username. No request can move between hosts on an existing connection.
 
 A session reserves a name before sending Welcome and publishes the route after Welcome is written. A registration guard removes the route on every exit. Issued labels carry a keyed tag, so a reconnecting publisher can reclaim its hostname without stored state. If the previous session still holds the name, Kumo pings it and replaces it when it does not answer. Stream IDs increase monotonically for the lifetime of a session. A reader can enqueue at most the receive window per stream and never waits for visitor I/O. Outgoing data is split into protocol-sized frames and sent through the same bounded FIFO as control traffic. Each producer waits for its turn before enqueuing another frame.
 

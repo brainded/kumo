@@ -28,7 +28,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Token,
+    config::{Token, user_label},
     http_io::{self, MAX_HEAD},
     session::Publishers,
     tunnel::{OpenError, Tunnel},
@@ -372,18 +372,18 @@ fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Bod
         Some("/v1/whoami" | "/metrics") => {}
         _ => return response(StatusCode::NOT_FOUND, json!({"error": "not found"})),
     }
-    let accepted = single_header(req.headers(), AUTHORIZATION).is_some_and(|value| {
-        value
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
-            && context.token.matches(&value[7..])
-    });
-    if !accepted {
+    let login = single_header(req.headers(), AUTHORIZATION)
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.split_at_checked(7))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer "))
+        .and_then(|(_, credential)| context.token.login(credential))
+        .and_then(|user| user.map_or_else(|| Some("kumo".to_owned()), user_label));
+    let Some(login) = login else {
         return response(
             StatusCode::UNAUTHORIZED,
             json!({"error": "authentication failed"}),
         );
-    }
+    };
     let publishers = context.publishers;
     let used = publishers.usage.current();
     if path == Some("/metrics") {
@@ -398,7 +398,7 @@ fn account(req: &Request<Incoming>, context: RequestContext<'_>) -> Response<Bod
     response(
         StatusCode::OK,
         json!({
-            "login": "kumo",
+            "login": login,
             "trust": 0,
             "limits": {"tunnels": null, "rate": 0, "warning": true},
             "usage": {"used": used, "cap": u64::MAX}
