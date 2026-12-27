@@ -36,18 +36,20 @@ For a native installation, build with `cargo build --locked --release` and run `
 
 ## Publish a local app
 
-With [Kiri](https://github.com/libracoder/kiri#install) installed and your local service listening on port 3000, use a separate Kiri configuration and the token from your VPS.
+With [Kiri](https://github.com/libracoder/kiri#install) installed on your computer, connect it to your server once:
 
 ```sh
-export KIRI_SHARE_SERVER=edge.example.net
-export KIRI_SHARE_CONFIG="$HOME/.kiri/kumo.json"
-KIRI_SHARE_TOKEN="$(cat "$HOME/.config/kumo/token")"
-export KIRI_SHARE_TOKEN
-: "${KIRI_SHARE_TOKEN:?Missing Kumo token}"
+ssh you@edge.example.net 'cd /opt/kumo && docker compose exec -T kumo \
+  kumo connect --config /etc/kumo/kumo.toml' | sh
+```
 
-kiri share status
+Then share a local service, here on port 3000:
+
+```sh
 kiri share 3000 --name demo --no-reserve
 ```
+
+The first command replaces Kiri's current sign-in, keeps a copy, and prints how to undo it. To keep Kiri Cloud as the default, use [environment variables](docs/deployment.md#use-environment-variables).
 
 To tell a team's URLs apart, as in `https://demo-ada-g7k4p2fr6wm5.share.example.net`, see [usernames in URLs](docs/deployment.md#usernames-in-urls).
 

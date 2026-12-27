@@ -28,4 +28,6 @@ A running stock Kiri session reconnected after Kumo restarted and served the app
 
 The Docker Compose test built Kumo on Linux with only the project build context, served as UID 65532 with read-only mounts and filesystem, and carried a request through stock Kiri on the published loopback port. The client and visitor both used the generated CA.
 
+`kumo connect` relies on Kiri reading `server` and `token` from `~/.kiri/share.json`. A Kiri CLI built from the source baseline used that file for its status and a live share. The desktop app reads the same file in that source, but has not been tested with it.
+
 The final Compose run also verified container-name resolution with stock Kiri 0.3.4. Kiri found a running BusyBox HTTP container through its engine socket and forwarded the published local port to the Kumo HTTPS URL.

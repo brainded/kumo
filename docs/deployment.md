@@ -1,6 +1,6 @@
 # Deploy Kumo on a VPS
 
-Use a Linux VPS with Docker Engine, the Docker Compose plugin, and an internet-facing TCP port. The first image build downloads the Rust toolchain image and locked dependencies. The running service uses the files you mount and runs as UID and GID 65532. The [walkthrough](walkthrough.md) applies these steps to a specific server and DNS provider.
+Use a Linux VPS with Docker Engine, the Docker Compose plugin, and an internet-facing TCP port. The running service uses the files you mount and runs as UID and GID 65532. The [walkthrough](walkthrough.md) applies these steps to a specific server and DNS provider.
 
 ## DNS and firewall
 
@@ -69,9 +69,30 @@ docker compose kill -s HUP kumo
 
 The log reports `TLS certificate reloaded`, or the reason Kumo kept the old certificate. To rotate the token, replace `secrets/kumo_token` with a newly generated value using the same permissions, update the publishing machines, and restart. Kumo loads the token and configuration only at process start. See [security and operations](security.md).
 
+## Container image
+
+Each release publishes `ghcr.io/brainded/kumo` for amd64 and arm64, tagged with its version and `latest`. Compose uses `latest` unless you set `KUMO_IMAGE` in `.env`, for example to stay on one version. To update, run `docker compose pull` and `docker compose up -d`.
+
+If Compose cannot download the image, `docker compose up -d` builds it from the source in the repository directory. Run `docker compose build` to choose that yourself. Building needs the Docker Buildx plugin and downloads the Rust toolchain image and locked dependencies.
+
 ## Connect Kiri
 
-Start a local service on port 3000 and run the following in a separate shell.
+On a Mac or Linux publishing machine, run this once. It assumes Kumo is in `/opt/kumo` and that you can use Docker on the server.
+
+```sh
+ssh you@edge.example.net 'cd /opt/kumo && docker compose exec -T kumo \
+  kumo connect --config /etc/kumo/kumo.toml' | sh
+kiri share status
+kiri share 3000
+```
+
+`kumo connect` prints a shell script that contains the publisher token. Piping it to `sh` keeps the token off your screen and out of your shell history. The script saves the server and token in `~/.kiri/share.json`, readable only by you, which Kiri uses by default. It copies an existing Kiri Cloud sign-in to `~/.kiri/share.before-kumo.json` and prints the command that restores it. Add `--user ada` after `kumo.toml` to put a [username in URLs](#usernames-in-urls).
+
+Someone without SSH access needs the script sent through a protected channel, because it holds the token. The script needs a Unix shell and has not been tested on Windows.
+
+### Use environment variables
+
+Variables override the saved sign-in. Use them in CI, or to keep Kiri Cloud as the default. Start a local service on port 3000 and run the following in a separate shell.
 
 ```sh
 export KIRI_SHARE_SERVER=edge.example.net
@@ -90,7 +111,7 @@ Open the live HTTPS URL printed by Kiri. Start additional shares in separate pro
 
 People who share one Kumo server can put their name in their URLs, as in `https://demo-ada-g7k4p2fr6wm5.share.example.net`. This needs no server setting, DNS record or certificate change.
 
-Kiri has no username setting, so the name travels in front of the token as `ada:TOKEN`. Each person sets `KUMO_USER` to their GitHub username. `KUMO_USER` is a convention for this command. Neither Kiri nor Kumo reads it.
+Kiri has no username setting, so the name travels in front of the token as `ada:TOKEN`. With `kumo connect`, add `--user ada`. With environment variables, each person sets `KUMO_USER` to their GitHub username. `KUMO_USER` is a convention for this command. Neither Kiri nor Kumo reads it.
 
 ```sh
 export KUMO_USER=ada

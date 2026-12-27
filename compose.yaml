@@ -1,7 +1,7 @@
 services:
   kumo:
     build: .
-    image: "${KUMO_IMAGE:-kumo:local}"
+    image: "${KUMO_IMAGE:-ghcr.io/brainded/kumo:latest}"
     environment:
       KUMO_LISTEN: "0.0.0.0:8443"
       KUMO_PUBLIC_PORT: "${KUMO_HTTPS_PORT:-443}"
