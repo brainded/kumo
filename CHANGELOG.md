@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-27)
 
 - Add `kumo connect`, which prints a script that saves the server and token as Kiri's sign-in and keeps a copy of the previous one.
 - Publish a prebuilt image for amd64 and arm64 with each release. Compose now uses it by default and builds from source when it cannot download it.
