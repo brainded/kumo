@@ -1,0 +1,56 @@
+# Publishes the container image for a version tag, after testing it on each platform.
+name: Image
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/brainded/kumo
+  VERSION: ${{ github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qxF "version = \"${VERSION#v}\"" Cargo.toml
+      - name: Build and test
+        run: python3 tests/compose-smoke.py
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag kumo:loopback-smoke "$IMAGE:${VERSION#v}-$ARCH"
+          docker push "$IMAGE:${VERSION#v}-$ARCH"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Combine the platforms under the release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version="${VERSION#v}"
+          tags=(-t "$IMAGE:$version")
+          # Prereleases such as 0.2.0-rc.1 do not move latest.
+          [[ "$version" == *-* ]] || tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod connect;
 mod http;
 mod http_io;
 mod metrics;
@@ -10,7 +11,7 @@ mod session;
 mod tunnel;
 mod visitor;
 
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -29,6 +30,14 @@ enum Command {
     Serve {
         #[arg(long, default_value = "kumo.toml")]
         config: PathBuf,
+    },
+    /// Print a shell script that points Kiri at this server. It contains the token.
+    Connect {
+        #[arg(long, default_value = "kumo.toml")]
+        config: PathBuf,
+        /// A GitHub username to put in this person's URLs.
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 
@@ -49,6 +58,13 @@ async fn main() -> Result<()> {
         .init();
     match command {
         Command::Serve { config } => server::serve(config::Config::load(&config)?).await,
+        Command::Connect { config, user } => {
+            let config = config::Config::load(&config)?;
+            let token = config::Token::load(&config.token_file)?;
+            let script = connect::script(&config, &token, user.as_deref())?;
+            std::io::stdout().write_all(script.as_bytes())?;
+            Ok(())
+        }
     }
 }
 

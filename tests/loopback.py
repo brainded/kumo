@@ -234,8 +234,8 @@ def kiri_environment(fixture, user=None):
 
 
 @contextmanager
-def share_process(fixture, kiri, target, *flags, engine_socket=None, user=None):
-    env = kiri_environment(fixture, user)
+def share_process(fixture, kiri, target, *flags, engine_socket=None, user=None, env=None):
+    env = env or kiri_environment(fixture, user)
     if engine_socket is not None:
         env["KIRI_SOCKET"] = str(engine_socket)
     with subprocess.Popen(
@@ -271,6 +271,71 @@ def share(fixture, kiri, target, *flags, engine_socket=None):
     with share_process(fixture, kiri, target, *flags, engine_socket=engine_socket) as process:
         yield next_url(process)
 
+
+
+def connect(fixture, home, *flags, extra=None):
+    command = [fixture.binary, "connect", "--config", fixture.config, *flags]
+    env = fixture.env | {"KUMO_PUBLIC_PORT": str(fixture.port)}
+    script = subprocess.run(command, env=env, check=True, capture_output=True).stdout
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]} | (extra or {})
+    result = subprocess.run(["sh"], input=script, env=env, check=True, capture_output=True)
+    output = (result.stdout + result.stderr).decode()
+    assert fixture.token not in output, "token appeared in connect output"
+    return output
+
+
+def connect_script(fixture):
+    fixture.port = 8443
+    server = f"{EDGE}:8443"
+    with tempfile.TemporaryDirectory(prefix="kumo home ") as temp:
+        home = Path(temp)
+        state = home / ".kiri"
+        config = state / "share.json"
+        backup = state / "share.before-kumo.json"
+
+        assert "rm ~/.kiri/share.json" in connect(fixture, home)
+        assert json.loads(config.read_text()) == {
+            "server": server, "token": fixture.token, "login": "kumo",
+        }
+        assert config.stat().st_mode & 0o777 == 0o600
+        connect(fixture, home, "--user", "Ada")
+        assert json.loads(config.read_text())["token"] == f"Ada:{fixture.token}"
+        assert not backup.exists(), "backed up Kumo's own sign-in"
+
+        cloud = '{"token": "cloud", "device": "1"}'
+        config.write_text(cloud)
+        assert "mv ~/.kiri/share.before-kumo.json" in connect(fixture, home)
+        connect(fixture, home)
+        assert backup.read_text() == cloud
+        assert backup.stat().st_mode & 0o777 == 0o600
+        config.write_text('{"server": "other.example.net", "token": "other"}')
+        connect(fixture, home)
+        assert backup.read_text() == cloud, "another server replaced the Kiri Cloud backup"
+        assert "override" in connect(fixture, home, extra={"KIRI_SHARE_TOKEN": "x"})
+        assert sorted(path.name for path in state.iterdir()) == [backup.name, config.name]
+
+    refused = subprocess.run(
+        [fixture.binary, "connect", "--config", fixture.config, "--user", "a'b"],
+        env=fixture.env, capture_output=True,
+    )
+    assert refused.returncode and not refused.stdout
+    print("Connect: Kiri sign-in, private files, backup and username checks passed")
+
+
+def stock_connect(fixture, kiri):
+    with fixture.server(), local_http("connected") as port:
+        home = fixture.root / "connected"
+        home.mkdir()
+        connect(fixture, home, "--user", "Ada")
+        env = {
+            key: val for key, val in kiri_environment(fixture).items()
+            if key not in ("KIRI_SHARE_SERVER", "KIRI_SHARE_CONFIG", "KIRI_SHARE_TOKEN")
+        } | {"HOME": str(home)}
+        with share_process(fixture, kiri, port, env=env) as publisher:
+            hostname = urlsplit(next_url(publisher)).hostname
+            assert "-ada-" in hostname, hostname
+            assert https(fixture, hostname)[0] == 200
+    print("Stock Kiri connect: a share using only the saved sign-in passed")
 
 
 def stock_handshake(fixture, kiri):
@@ -1116,6 +1181,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kumo-loopback-") as temp:
         fixture = Fixture(Path(temp), args.binary.resolve())
         foundation(fixture)
+        connect_script(fixture)
         protocol(fixture)
         half_close(fixture)
         security(fixture)
@@ -1130,6 +1196,7 @@ def main():
         rotation(fixture)
         if args.kiri:
             stock_handshake(fixture, args.kiri.resolve())
+            stock_connect(fixture, args.kiri.resolve())
             stock_http(fixture, args.kiri.resolve())
             stock_concurrency(fixture, args.kiri.resolve())
             stock_reliability(fixture, args.kiri.resolve())

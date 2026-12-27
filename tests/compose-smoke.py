@@ -105,6 +105,8 @@ def main():
             }
             auth = [("Authorization", f"Bearer {fixture.token}")]
             assert https(fixture, EDGE, "/v1/whoami", headers=auth)[0] == 200
+            script = compose("exec", "-T", "kumo", "kumo", "connect", "--config", "/etc/kumo/kumo.toml", capture_output=True).stdout
+            assert f"{EDGE}:{fixture.port}".encode() in script
             if args.kiri:
                 kiri = args.kiri.resolve()
                 result = subprocess.check_output(

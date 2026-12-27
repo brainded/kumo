@@ -28,6 +28,8 @@ python3 tests/compose-smoke.py --kiri "$(command -v kiri)" \
   --engine-socket "$HOME/.kiri/run/docker.sock"
 ```
 
+Pushing a `v` tag that matches the version in `Cargo.toml` runs the Compose smoke test on amd64 and arm64, then publishes the image. A prerelease tag such as `v0.2.0-rc.1` does not move `latest`.
+
 Run the release dependency checks with [cargo-deny](https://embarkstudios.github.io/cargo-deny/).
 
 ```sh
